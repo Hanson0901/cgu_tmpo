@@ -131,13 +131,15 @@
     return true;
   }
 
-  function matchDepartment(rule, department) {
+  function matchDepartment(rule, department, exactOnly) {
     if (!rule || !rule.departments || !rule.departments.length) return true;
     var candidate = key(department);
     return rule.departments.some(function (name) {
       var pattern = key(name);
       if (pattern === "*" || pattern === "all" || pattern === "全部") return true;
       if (!candidate) return false;
+      // 「醫學系」是「生物醫學系」的子字串；名稱完全相符時不再做模糊比對。
+      if (exactOnly) return candidate === pattern;
       return candidate === pattern || candidate.indexOf(pattern) >= 0 || pattern.indexOf(candidate) >= 0;
     });
   }
@@ -203,18 +205,77 @@
     return candidate === wanted || candidate.indexOf(wanted) >= 0 || wanted.indexOf(candidate) >= 0;
   }
 
-  function domainFor(course, rule) {
+  // A course may be listed under several domains; return every candidate.
+  function domainsFor(course, rule) {
     var map = rule.domainCourses || {};
     var direct = Object.keys(map).find(function (domain) {
       return normalizeDomainName(course.domain) && normalizeDomainName(course.domain) === normalizeDomainName(domain);
     });
-    var found = Object.keys(map).find(function (domain) { return nameMatches(course.name, map[domain]); });
+    var found = Object.keys(map).filter(function (domain) { return nameMatches(course.name, map[domain]); });
     // FIELDNAME is also used as a broad catalog filter (for example 通識 or
     // 校定選修), so an arbitrary non-empty value is not necessarily a
     // graduation domain. Prefer the explicit rule map whenever possible.
-    if (direct) return direct;
-    if (found) return found;
-    return "未分類";
+    if (direct) return [direct];
+    return found.length ? found : ["未分類"];
+  }
+
+  function domainFor(course, rule) { return domainsFor(course, rule)[0]; }
+
+  function domainCounts(rule, domain) {
+    return domain !== "未分類" && (!rule.countedDomains || rule.countedDomains.indexOf(domain) >= 0);
+  }
+
+  // 一門課只能擇一領域計算：在所有分配組合中挑「達標領域數最多」者，同分時
+  // 挑各領域朝門檻累積最多學分者。rule.domainChoices（課名 key → 領域）是
+  // 使用者手動指定，優先於自動分配。
+  function assignDomains(list, rule, isCounted, threshold) {
+    var choices = rule.domainChoices || {};
+    var options = list.map(function (course) {
+      var candidates = domainsFor(course, rule);
+      var pinned = choices[nameKey(course.name)];
+      var usable = candidates.indexOf(pinned) >= 0 ? [pinned] : (isCounted(course) ? candidates : candidates.slice(0, 1));
+      return { course: course, candidates: candidates, options: usable };
+    });
+    function score(pick) {
+      var credits = {};
+      options.forEach(function (o, i) {
+        if (isCounted(o.course)) credits[pick[i]] = (credits[pick[i]] || 0) + o.course.credits;
+      });
+      var qualifying = 0, progress = 0;
+      Object.keys(credits).forEach(function (domain) {
+        if (!domainCounts(rule, domain)) return;
+        if (threshold > 0 ? credits[domain] >= threshold : credits[domain] > 0) qualifying += 1;
+        progress += threshold > 0 ? Math.min(credits[domain], threshold) : credits[domain];
+      });
+      return qualifying * 1e6 + progress;
+    }
+    var pick = options.map(function (o) { return o.options[0]; });
+    var flexible = options.map(function (o, i) { return i; }).filter(function (i) { return options[i].options.length > 1; });
+    var combos = flexible.reduce(function (n, i) { return n * options[i].options.length; }, 1);
+    if (combos <= 20000) {
+      var best = pick.slice(), bestScore = score(best);
+      (function walk(k) {
+        if (k === flexible.length) {
+          var current = score(pick);
+          if (current > bestScore) { bestScore = current; best = pick.slice(); }
+          return;
+        }
+        options[flexible[k]].options.forEach(function (domain) { pick[flexible[k]] = domain; walk(k + 1); });
+      })(0);
+      pick = best;
+    } else {
+      // ponytail: 組合過多時（約 8 門以上跨多領域課）改逐門貪婪挑最佳領域，可能非全域最佳；需要時改 DP/剪枝搜尋。
+      flexible.forEach(function (i) {
+        var bestDomain = pick[i], bestScore = -1;
+        options[i].options.forEach(function (domain) {
+          pick[i] = domain;
+          var current = score(pick);
+          if (current > bestScore) { bestScore = current; bestDomain = domain; }
+        });
+        pick[i] = bestDomain;
+      });
+    }
+    return options.map(function (o, i) { return { course: o.course, domain: pick[i], candidates: o.candidates }; });
   }
 
   function hasMappedDomain(course, rule) {
@@ -270,23 +331,24 @@
     var passedCredits = passed.reduce(function (sum, c) { return sum + c.credits; }, 0);
     var inProgressCredits = inProgress.reduce(function (sum, c) { return sum + c.credits; }, 0);
     var plannedCredits = planned.reduce(function (sum, c) { return sum + c.credits; }, 0);
-    var domains = {};
-    list.forEach(function (c) {
-      var domain = domainFor(c, rule);
-      if (!domains[domain]) domains[domain] = { passed: 0, inProgress: 0, planned: 0, courses: [] };
-      domains[domain][c.status] += c.credits;
-      domains[domain].courses.push(c);
-    });
     var required = number(firstValue(rule.requiredCredits, rule.required_credits, rule.required, rule.credits), 0);
     var minDomainCredits = number(firstValue(rule.perDomainCredits, rule.minCreditsPerDomain, rule.min_credits_per_domain), 0);
     var countInProgress = rule.countInProgress === true || rule.count_in_progress === 1 || rule.count_in_progress === true;
     var countPlanned = rule.countPlanned === true || rule.count_planned === 1 || rule.count_planned === true;
+    var isCounted = function (c) { return c.passed || (c.inProgress && countInProgress) || (c.planned && countPlanned); };
+    var assignments = assignDomains(list, rule, isCounted, minDomainCredits);
+    var domains = {};
+    assignments.forEach(function (a) {
+      if (!domains[a.domain]) domains[a.domain] = { passed: 0, inProgress: 0, planned: 0, courses: [] };
+      domains[a.domain][a.course.status] += a.course.credits;
+      domains[a.domain].courses.push(a.course);
+    });
     var qualifyingDomains = Object.keys(domains).filter(function (domain) {
       var item = domains[domain];
       var domainCredits = item.passed + (countInProgress ? item.inProgress : 0) + (countPlanned ? item.planned : 0);
       // A zero threshold means "has at least one counted course", rather than
       // every domain appearing in the catalog.
-      if (domain === "未分類") return false;
+      if (!domainCounts(rule, domain)) return false;
       return minDomainCredits > 0 ? domainCredits >= minDomainCredits : domainCredits > 0;
     });
     var counted = passedCredits;
@@ -307,6 +369,7 @@
     return {
       id: rule.id,
       label: rule.label || rule.name || rule.id,
+      rule: rule,
       type: ruleType,
       requiredCredits: required,
       passedCredits: passedCredits,
@@ -320,6 +383,7 @@
       countInProgress: countInProgress,
       countPlanned: countPlanned,
       domains: domains,
+      assignments: assignments,
       courses: list,
       complete: complete,
       status: complete ? "completed" : (counted > 0 || inProgressCredits > 0 || plannedCredits > 0 ? "inProgress" : "missing"),
@@ -357,17 +421,27 @@
     return current;
   }
 
-  function selectRules(rules, department, admissionTerm) {
+  function selectRules(rules, department, admissionTerm, programs) {
     var list = Array.isArray(rules) ? rules : (rules && Array.isArray(rules.rules) ? rules.rules : []);
-    return list.filter(function (rule) {
-      return matchDepartment(rule, department) && matchAdmission(rule, admissionTerm);
+    var candidate = key(department);
+    var exactOnly = Boolean(candidate) && list.some(function (rule) {
+      return (rule.departments || []).some(function (name) { return key(name) === candidate; });
     });
+    var selected = list.filter(function (rule) {
+      // 學程規則（例如榮譽學程）只在學生選擇修讀該學程時套用。
+      if (rule.program && (programs || []).indexOf(rule.program) < 0) return false;
+      return matchDepartment(rule, department, exactOnly) && matchAdmission(rule, admissionTerm);
+    });
+    // 系所規則可取代通用規則（例如各系畢業總學分不同）。
+    var replaced = new Set();
+    selected.forEach(function (rule) { (rule.replaces || []).forEach(function (id) { replaced.add(id); }); });
+    return selected.filter(function (rule) { return !replaced.has(rule.id); });
   }
 
   function calculate(input) {
     input = input || {};
     var courses = (input.courses || []).concat(input.selectedCourses || []).map(normalizeCourse);
-    var rules = selectRules(input.rules || [], input.department, input.admissionTerm);
+    var rules = selectRules(input.rules || [], input.department, input.admissionTerm, input.programs);
     var results = rules.map(function (rule) { return summarizeRule(rule, courses, input.department); });
     var total = results.find(function (r) { return r.type === "total" || r.id === "total"; });
     // The total must be the union of courses accepted by at least one selected
@@ -375,7 +449,8 @@
     // that belongs to more than one category, while summing every passed row
     // would include failed/retaken or otherwise unclassified credits.
     var valid = new Map();
-    results.filter(function (result) { return !isTotalRule(null, result); }).forEach(function (result) {
+    // 學程學分另計，不併入畢業總學分。
+    results.filter(function (result) { return !isTotalRule(null, result) && !result.rule.program; }).forEach(function (result) {
       result.courses.forEach(function (course) {
         if (!countedForResult(course, result)) return;
         var identity = courseIdentity(course);

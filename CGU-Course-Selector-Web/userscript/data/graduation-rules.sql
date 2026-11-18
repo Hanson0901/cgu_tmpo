@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS graduation_rules (
   same_department INTEGER NOT NULL DEFAULT 0,
   count_in_progress INTEGER NOT NULL DEFAULT 0,
   count_planned INTEGER NOT NULL DEFAULT 0,
+  program TEXT, -- 非空值（例如 'honors'）的規則只在使用者勾選該學程時套用
   source_url TEXT,
   source_note TEXT,
   FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE CASCADE,
@@ -52,6 +53,7 @@ CREATE TABLE IF NOT EXISTS rule_domains (
   rule_id TEXT NOT NULL,
   domain_id TEXT NOT NULL,
   label TEXT NOT NULL,
+  counted INTEGER NOT NULL DEFAULT 1, -- 0 = 學分計入但不算「達標領域」
   PRIMARY KEY (rule_id, domain_id),
   FOREIGN KEY (rule_id) REFERENCES graduation_rules(id) ON DELETE CASCADE
 );
@@ -72,20 +74,37 @@ CREATE TABLE IF NOT EXISTS rule_courses (
   FOREIGN KEY (rule_id) REFERENCES graduation_rules(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS department_aliases (
+  department_id TEXT NOT NULL,
+  alias TEXT NOT NULL,
+  PRIMARY KEY (department_id, alias),
+  FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE CASCADE
+);
+
+-- 系所規則套用時，移除被取代的通用規則（例如各系自訂畢業總學分）。
+CREATE TABLE IF NOT EXISTS rule_replaces (
+  rule_id TEXT NOT NULL,
+  replaced_rule_id TEXT NOT NULL,
+  PRIMARY KEY (rule_id, replaced_rule_id),
+  FOREIGN KEY (rule_id) REFERENCES graduation_rules(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_graduation_rules_lookup
   ON graduation_rules(department_id, admission_term_id);
 CREATE INDEX IF NOT EXISTS idx_rule_domain_courses_name
   ON rule_domain_courses(course_name);
 
--- Seed values mirror userscript/data/graduation-rules.json.  Departments and
--- later cohorts can be added without changing the schema.
+-- Seed values mirror userscript/data/graduation-rules.json.  各系 115 學年規則見
+-- graduation-rules-departments.sql（由 build_department_rules.py 產生）。
 INSERT OR IGNORE INTO departments(id, name, college) VALUES
   ('*', '全部系所', NULL),
   ('cs', '資訊工程學系', '智慧運算學院');
 
 INSERT OR IGNORE INTO admission_terms(id, label, start_year, end_year) VALUES
   ('*', '全部入學學期', NULL, NULL),
-  ('112+', '112 學年度（含）後', 112, NULL);
+  ('112+', '112 學年度（含）後', 112, NULL),
+  ('112-114', '112–114 學年度', 112, 114),
+  ('115+', '115 學年度（含）後', 115, NULL);
 
 INSERT OR IGNORE INTO graduation_rules
   (id, department_id, admission_term_id, label, kind, required_credits, same_department, source_url, source_note)
@@ -107,6 +126,9 @@ VALUES
 
 UPDATE graduation_rules SET min_domains = 2, min_credits_per_domain = 12 WHERE id = 'department-elective';
 UPDATE graduation_rules SET min_domains = 3 WHERE id = 'general-multi';
+-- 資工系 115 學年起改用 graduation-rules-departments.sql 的 dept-cs-* 規則。
+UPDATE graduation_rules SET admission_term_id = '112-114'
+  WHERE id IN ('department-required', 'department-elective', 'department-other-elective');
 
 INSERT OR IGNORE INTO rule_categories(rule_id, category) VALUES
   ('university-core', '校定必修'), ('university-core', '通識核心課程'), ('university-core', '核心課程'),
@@ -656,3 +678,15 @@ INSERT OR IGNORE INTO rule_domain_courses(rule_id, domain_id, course_name) VALUE
   ('general-multi', 'cross-disciplinary', '龜山區稻米產業多元化（場域）'),
   ('general-multi', 'cross-disciplinary', '食安永續桃竹苗無抗生素雞場之共創實踐'),
   ('general-multi', 'cross-disciplinary', '無抗生素雞場之場域實作');
+
+-- 榮譽學程（勾選「修讀榮譽學程」才套用；學分另計，不併入畢業總學分）。
+-- 來源：data/rules/榮譽學程學生手冊_112入學適用.pdf（112 學年度入學適用）。
+INSERT OR IGNORE INTO admission_terms(id, label, start_year, end_year) VALUES ('112', '112 學年度', 112, 112);
+INSERT OR IGNORE INTO graduation_rules(id, department_id, admission_term_id, label, kind, required_credits, program, source_url, source_note) VALUES ('honors-critical', '*', '112', '榮譽學程｜批判性思考：品德與幸福（必修 3 學分）', 'credits', 3, 'honors', 'data/rules/榮譽學程學生手冊_112入學適用.pdf', '全校共構必修，一上或一下；可抵修通識核心任一領域 3 學分。');
+INSERT OR IGNORE INTO rule_courses(rule_id, course_name, mode) VALUES ('honors-critical', '批判性思考', 'include'), ('honors-critical', '品德與幸福', 'include');
+INSERT OR IGNORE INTO graduation_rules(id, department_id, admission_term_id, label, kind, required_credits, program, source_url, source_note) VALUES ('honors-forum', '*', '112', '榮譽學程｜青年領袖論壇（必修 2 學分）', 'credits', 2, 'honors', 'data/rules/榮譽學程學生手冊_112入學適用.pdf', '全校共構必修，二上；可抵修通識多元選修任一領域 2 學分。');
+INSERT OR IGNORE INTO rule_courses(rule_id, course_name, mode) VALUES ('honors-forum', '青年領袖論壇', 'include');
+INSERT OR IGNORE INTO graduation_rules(id, department_id, admission_term_id, label, kind, required_credits, program, source_url, source_note) VALUES ('honors-english', '*', '112', '榮譽學程｜英文專修學習（必修 6 學分）', 'credits', 6, 'honors', 'data/rules/榮譽學程學生手冊_112入學適用.pdf', '全校共構必修，一～三年級共 6 學期、每學期 1 學分；可抵修通識英文領域 6 學分。');
+INSERT OR IGNORE INTO rule_courses(rule_id, course_name, mode) VALUES ('honors-english', '英文專修學習', 'include');
+INSERT OR IGNORE INTO graduation_rules(id, department_id, admission_term_id, label, kind, required_credits, program, source_url, source_note) VALUES ('honors-advanced', '*', '112', '榮譽學程｜三院進階專業課程（必選修 3 學分）', 'credits', 3, 'honors', 'data/rules/榮譽學程學生手冊_112入學適用.pdf', '可跨院修讀，採計為各系選修之自由學分。「校外實習」「海外研習」指工學院帶站課程，其他系同名課程也會被算入，請自行確認。');
+INSERT OR IGNORE INTO rule_courses(rule_id, course_name, mode) VALUES ('honors-advanced', '跨文化、健康、與醫療', 'include_exact'), ('honors-advanced', '國際醫療專業人才培育', 'include_exact'), ('honors-advanced', '大腦與認知科學', 'include_exact'), ('honors-advanced', '人工智慧', 'include_exact'), ('honors-advanced', '校外實習', 'include_exact'), ('honors-advanced', '海外研習', 'include_exact'), ('honors-advanced', '智慧感測實務應用', 'include_exact'), ('honors-advanced', '物聯網產業創新應用個案', 'include_exact'), ('honors-advanced', '國際管理人才培育', 'include_exact'), ('honors-advanced', '人工智慧講座', 'include_exact'), ('honors-advanced', '國際教育及生活體驗', 'include_exact'), ('honors-advanced', '國際智慧專業人才培育', 'include_exact');

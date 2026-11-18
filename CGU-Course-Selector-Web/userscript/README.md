@@ -37,4 +37,12 @@ const report = CGUGraduationCalculator.calculate({
 node src/graduation-calculator.test.js
 ```
 
-目前 seed 是 112 學年度（含）後的通用規則與資訊工程學系範例，並非所有系所的官方完整門檻。請依[教務處各系選修表](https://www.cgu.edu.tw/freshman/Contents?nodeId=19531)覆核後匯入或更新 JSON/SQL；介面會顯示目前使用的是內建 seed 或使用者匯入資料。
+內建 24 個學系／學位學程的畢業門檻（總學分、系定必修、系選修與領域），由[教務處 115 學年度入學必選修科目表](https://www.cgu.edu.tw/freshman/Contents?nodeId=19531)人工轉錄。設定頁的系所為下拉選單；畢業門檻每張卡片可點開查看已計入課程與該項認列的課名清單。
+
+各系資料集中在 `data/build_department_rules.py`，修改後執行下列指令會重新產生 `data/graduation-rules-departments.sql` 並同步 `graduation-rules.json` 的 `dept-*` 規則，再重新建置腳本：
+
+```bash
+python3 userscript/data/build_department_rules.py
+```
+
+SQLite 載入順序：先 `graduation-rules.sql`（schema 與校定規則），再 `graduation-rules-departments.sql`。各系規則以 115 學年科目表作為 112 學年起的預設（資工系 112–114 仍用原本規則）；舊入學年度請以當年科目表覆核。

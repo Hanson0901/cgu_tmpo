@@ -36,4 +36,4 @@ docs/
 .playwright-mcp/
 .env
 
-data
+data!userscript/data/

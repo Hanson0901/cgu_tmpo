@@ -1,7 +1,45 @@
 const assert = require('assert');
 const calculator = require('./graduation-calculator.js');
 const rules = require('../data/graduation-rules.json').rules;
-assert.strictEqual(calculator.selectRules({ rules }, '資訊工程學系', '112-1').length, rules.length);
+const ids = (department, term) => calculator.selectRules({ rules }, department, term).map((rule) => rule.id);
+assert.strictEqual(ids('資訊工程學系', '112-1').length, 7);
+// 115 入學資工系改用 dept-cs-*，並以系總學分取代通用 total。
+assert.deepStrictEqual(ids('資訊工程學系', '115').filter((id) => id.startsWith('dept-') || id === 'total' || id.startsWith('department-')),
+  ['dept-cs-total', 'dept-cs-required', 'dept-cs-elective']);
+// 「醫學系」不可因子字串套到「生物醫學系」。
+assert.ok(ids('生物醫學系', '115').every((id) => !id.startsWith('dept-med-')));
+// 學士後護理不修通識，通識規則被取代。
+assert.deepStrictEqual(ids('學士後護理學系', '115'), ['dept-pbn-total', 'dept-pbn-required', 'dept-pbn-elective']);
+const elecReport = calculator.calculate({
+  department: '電子工程學系', admissionTerm: '115', rules,
+  courses: [
+    { name: '英文口說與報告(1)', credits: 9, category: '系選修', grade: 90 },
+    { name: '光學', credits: 9, category: '系選修', grade: 90 }
+  ]
+});
+assert.deepStrictEqual(elecReport.requirements.find((item) => item.id === 'dept-elec-elective').qualifyingDomains, ['綠能照明領域']);
+assert.strictEqual(elecReport.total.requiredCredits, 129);
+
+// 資工系：Unix程式設計 同屬三領域，平行程式設計 同屬兩領域。自動分配要讓兩個領域各達 12 學分。
+const csCourses = [
+  { name: 'Unix程式設計', credits: 3, grade: 90 },
+  { name: '平行程式設計', credits: 3, grade: 90 },
+  { name: '編譯器設計', credits: 3, grade: 90 },
+  { name: '作業系統實務', credits: 3, grade: 90 },
+  { name: '物件導向軟體設計', credits: 3, grade: 90 },
+  { name: '網頁程式設計', credits: 3, grade: 90 },
+  { name: '網路應用軟體設計', credits: 3, grade: 90 },
+  { name: '資料庫系統設計', credits: 3, grade: 90 }
+];
+const csElective = (choices) => calculator.calculate({
+  department: '資訊工程學系', admissionTerm: '115', courses: csCourses,
+  rules: rules.map((rule) => rule.id === 'dept-cs-elective' ? Object.assign({}, rule, { domainChoices: choices }) : rule)
+}).requirements.find((item) => item.id === 'dept-cs-elective');
+assert.deepStrictEqual(csElective().qualifyingDomains.sort(), ['計算機網路技術', '資訊系統設計'].sort());
+assert.strictEqual(csElective().assignments.find((a) => a.course.name === 'Unix程式設計').candidates.length, 3);
+// 使用者把 Unix 指定到人工智慧後，網路領域只剩 9 學分。
+const pinned = csElective({ unix程式設計: '人工智慧' });
+assert.strictEqual(pinned.assignments.find((a) => a.course.name === 'Unix程式設計').domain, '人工智慧');
 
 const report = calculator.calculate({
   department: '資訊工程學系',
@@ -166,3 +204,24 @@ assert.strictEqual(crossDepartment.requirements.find((item) => item.id === 'depa
 assert.strictEqual(crossDepartment.requirements.find((item) => item.id === 'department-elective').passedCredits, 3);
 assert.strictEqual(crossDepartment.requirements.find((item) => item.id === 'department-other-elective').passedCredits, 4);
 console.log('graduation calculator tests passed');
+
+// 榮譽學程（112 入學）：未勾選不套用；同名的英文專修學習依開課序號分開計算；不併入畢業總學分。
+assert.ok(ids('資訊工程學系', '112').every((id) => !id.startsWith('honors-')));
+const honorsReport = (term) => calculator.calculate({
+  department: '資訊工程學系', admissionTerm: term, rules, programs: ['honors'],
+  courses: [
+    { id: 'c1', name: '批判性思考：品德與幸福', credits: 3, grade: 90 },
+    { id: 'e1', name: '英文專修學習', credits: 1, grade: 90 },
+    { id: 'e2', name: '英文專修學習', credits: 1, grade: 90 },
+    { id: 'a1', name: '大腦與認知科學', credits: 3, grade: 90 }
+  ]
+});
+const honors = honorsReport('112');
+const card = (id) => honors.requirements.find((item) => item.id === id);
+assert.strictEqual(card('honors-critical').complete, true);
+assert.strictEqual(card('honors-advanced').complete, true);
+assert.strictEqual(card('honors-english').passedCredits, 2);
+assert.strictEqual(card('honors-english').complete, false);
+assert.ok(honors.total.validCourses.every((c) => c.name !== '英文專修學習'));
+assert.ok(honorsReport('113').requirements.every((item) => !item.id.startsWith('honors-')));
+console.log('honors tests passed');
