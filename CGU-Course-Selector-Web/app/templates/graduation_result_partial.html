@@ -1,0 +1,258 @@
+{% set r = report %}
+{% set recognized_credits = r.recognized_credits | float %}
+{% set required_credits = r.required_credits | float %}
+<div x-data="graduationApp()" x-init="init()" class="space-y-6">
+
+    <!-- 頂部狀態 + 重新分析 -->
+    <div class="flex items-center justify-between">
+        <div>
+            <span class="px-3 py-1 rounded-full text-sm font-semibold
+                {% if r.status == '符合畢業資格' %}bg-green-100 text-green-800
+                {% else %}bg-orange-100 text-[#C48400]{% endif %}">
+                {{ r.status }}
+            </span>
+        </div>
+        <form method="post" action="/graduation/reset">
+            <button type="submit"
+                    class="text-sm text-gray-500 hover:text-gray-700 underline">
+                重新分析
+            </button>
+        </form>
+    </div>
+
+    <!-- 概覽卡片 -->
+    <div class="bg-white rounded-lg shadow border border-gray-200 p-6">
+        <div class="flex items-center justify-between mb-4">
+            <div>
+                <h2 class="text-xl font-semibold text-[#333333]">學分概覽</h2>
+                <p class="text-gray-500 mt-1 text-sm">{{ r.one_sentence_summary }}</p>
+            </div>
+            <div class="text-right">
+                <div class="text-4xl font-bold {% if recognized_credits >= required_credits %}text-green-600{% else %}text-[#E39800]{% endif %}">
+                    {{ r.recognized_credits }} / {{ r.required_credits }}
+                </div>
+                <div class="text-sm text-gray-500">已認列 / 需要</div>
+            </div>
+        </div>
+        {% set pct = [((recognized_credits / required_credits * 100) if required_credits > 0 else 0) | round | int, 100] | min %}
+        <div class="overflow-hidden h-3 rounded bg-orange-100">
+            <div class="h-3 rounded bg-gradient-to-r from-[#E39800] to-[#C48400] transition-all"
+                 style="width: {{ pct }}%"></div>
+        </div>
+        <p class="text-right text-xs text-gray-500 mt-1">{{ pct }}%</p>
+    </div>
+
+    <!-- 各類別完成狀況 -->
+    {% if r.requirements %}
+    <div class="bg-white rounded-lg shadow border border-gray-200 p-6">
+        <h3 class="text-lg font-semibold text-[#333333] mb-4">各類別完成狀況</h3>
+        <div class="space-y-4">
+            {% for req in r.requirements %}
+            {% set parsed_pct = 100 if req.status == '已完成' else ([((req.completed | string | replace('學分','') | replace('已修','') | trim | float(0)) / ([req.required | string | replace('學分','') | replace('需','') | trim | float(1), 1] | max) * 100) | round | int, 100] | min) %}
+            {% set req_pct = req.progress_percent | default(parsed_pct) %}
+            <div class="rounded-lg border border-gray-200 p-4">
+                <button type="button"
+                        class="w-full text-left"
+                        @click="toggleRequirement({{ loop.index0 }})"
+                        :aria-expanded="isRequirementExpanded({{ loop.index0 }}).toString()"
+                        aria-controls="requirement-details-{{ loop.index0 }}">
+                    <div class="flex items-center justify-between gap-3 text-sm mb-1">
+                        <span class="font-medium text-gray-700">{{ req.category }}</span>
+                        <span class="flex items-center gap-2">
+                            <span class="{% if req.status == '已完成' %}text-green-600{% elif req.status == '進行中' %}text-blue-600{% else %}text-[#C48400]{% endif %} font-medium">
+                                {{ req.status }}
+                            </span>
+                            <span class="text-gray-500" x-text="isRequirementExpanded({{ loop.index0 }}) ? '收合' : '展開'"></span>
+                        </span>
+                    </div>
+                    <div class="text-xs text-gray-500 mb-1">
+                        完成：{{ req.completed }} ｜ 需要：{{ req.required }}
+                        {% if req.missing %} ｜ 缺少：{{ req.missing }}{% endif %}
+                    </div>
+                    <div class="w-full bg-gray-200 rounded-full h-2">
+                        <div class="h-2 rounded-full {% if req.status == '已完成' %}bg-green-500{% elif req.status == '進行中' %}bg-blue-500{% else %}bg-[#E39800]{% endif %}"
+                             style="width: {{ req_pct }}%"></div>
+                    </div>
+                </button>
+
+                <div id="requirement-details-{{ loop.index0 }}" x-show="isRequirementExpanded({{ loop.index0 }})" x-cloak class="mt-4 border-t border-gray-100 pt-4">
+                    {% if req.course_details %}
+                    {% set details = req.course_details %}
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4 text-sm">
+                        <div class="rounded bg-green-50 p-3">
+                            <div class="text-xs text-green-700">已通過</div>
+                            <div class="font-semibold text-green-800">{{ details.passed_credits | default(0) }} 學分</div>
+                        </div>
+                        <div class="rounded bg-blue-50 p-3">
+                            <div class="text-xs text-blue-700">進行中</div>
+                            <div class="font-semibold text-blue-800">{{ details.in_progress_credits | default(0) }} 學分</div>
+                        </div>
+                        <div class="rounded bg-orange-50 p-3">
+                            <div class="text-xs text-[#C48400]">計入合計</div>
+                            <div class="font-semibold text-[#C48400]">{{ details.total_counted_credits | default(0) }} 學分</div>
+                        </div>
+                    </div>
+
+                    {% if details.domains %}
+                    <div class="space-y-3 mb-4">
+                        {% for domain in details.domains %}
+                        <div class="rounded bg-gray-50 border border-gray-200 p-3">
+                            <div class="flex justify-between text-sm font-medium text-gray-700 mb-2">
+                                <span>{{ domain.name }}</span>
+                                <span>{{ domain.total_counted_credits }} 學分</span>
+                            </div>
+                            {% if domain.courses %}
+                            <div class="flex flex-wrap gap-2">
+                                {% for course in domain.courses %}
+                                <span class="rounded-full px-2 py-1 text-xs {% if course.status == '已通過' %}bg-green-100 text-green-800{% else %}bg-blue-100 text-blue-800{% endif %}">
+                                    {{ course.name }} {{ course.credits }}學分{% if course.status == '進行中' %}（進行中）{% endif %}
+                                </span>
+                                {% endfor %}
+                            </div>
+                            {% endif %}
+                        </div>
+                        {% endfor %}
+                    </div>
+                    {% endif %}
+
+                    {% if details.courses %}
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full divide-y divide-gray-200 text-sm">
+                            <thead class="bg-gray-50">
+                                <tr>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500">學期</th>
+                                    <th class="px-3 py-2 text-left text-xs font-medium text-gray-500">課程</th>
+                                    <th class="px-3 py-2 text-center text-xs font-medium text-gray-500">學分</th>
+                                    <th class="px-3 py-2 text-center text-xs font-medium text-gray-500">成績</th>
+                                    <th class="px-3 py-2 text-center text-xs font-medium text-gray-500">狀態</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-gray-100">
+                                {% for course in details.courses %}
+                                <tr>
+                                    <td class="px-3 py-2 text-gray-600">{{ course.term }}</td>
+                                    <td class="px-3 py-2 font-medium text-gray-800">{{ course.name }}</td>
+                                    <td class="px-3 py-2 text-center text-gray-600">{{ course.credits }}</td>
+                                    <td class="px-3 py-2 text-center text-gray-600">{{ course.score or '-' }}</td>
+                                    <td class="px-3 py-2 text-center">
+                                        <span class="rounded px-2 py-1 text-xs {% if course.status == '已通過' %}bg-green-100 text-green-800{% elif course.status == '進行中' %}bg-blue-100 text-blue-800{% else %}bg-gray-100 text-gray-700{% endif %}">
+                                            {{ course.status }}
+                                        </span>
+                                    </td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% else %}
+                    <p class="text-sm text-gray-500">此類別沒有可顯示的已認列課程明細。</p>
+                    {% endif %}
+                    {% else %}
+                    <p class="text-sm text-gray-500">此類別尚未提供課程明細，請重新分析以產生明細。</p>
+                    {% endif %}
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
+    <!-- 缺修課程 -->
+    {% if r.missing_items %}
+    <div class="bg-white rounded-lg shadow overflow-hidden border border-gray-200">
+        <div class="px-4 py-3 bg-gray-50 border-b">
+            <h3 class="font-semibold text-[#333333]">缺修項目</h3>
+        </div>
+        <table class="min-w-full divide-y divide-gray-200">
+            <thead class="bg-gray-50">
+                <tr>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">優先級</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">類別</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">缺少項目</th>
+                    <th class="px-4 py-3 text-center text-xs font-medium text-gray-500 uppercase">學分</th>
+                    <th class="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">建議動作</th>
+                </tr>
+            </thead>
+            <tbody class="bg-white divide-y divide-gray-200">
+                {% for item in r.missing_items %}
+                <tr class="hover:bg-orange-50">
+                    <td class="px-4 py-3">
+                        <span class="px-2 py-1 rounded text-xs
+                            {% if item.priority in ('high', '高') %}bg-red-100 text-red-800
+                            {% elif item.priority in ('medium', '中') %}bg-orange-100 text-[#C48400]
+                            {% else %}bg-gray-100 text-gray-800{% endif %}">
+                            {{ item.priority }}
+                        </span>
+                    </td>
+                    <td class="px-4 py-3 text-sm text-gray-700">{{ item.category }}</td>
+                    <td class="px-4 py-3 text-sm font-medium text-gray-900">{{ item.item }}</td>
+                    <td class="px-4 py-3 text-sm text-center text-gray-700">{{ item.credits }}</td>
+                    <td class="px-4 py-3 text-sm text-gray-500">{{ item.recommended_action }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    <!-- 下學期選課建議 -->
+    {% if r.next_semester_recommendations %}
+    <div class="bg-blue-50 border border-blue-200 rounded-lg p-4">
+        <h3 class="font-semibold text-blue-800 mb-2">下學期選課建議</h3>
+        <ul class="space-y-2">
+            {% for rec in r.next_semester_recommendations %}
+            <li class="text-sm text-blue-700 flex items-start gap-2">
+                {% if rec is mapping %}
+                    {% if rec.priority == "high" %}
+                    <span class="shrink-0 mt-0.5 px-1.5 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700">高</span>
+                    {% elif rec.priority == "medium" %}
+                    <span class="shrink-0 mt-0.5 px-1.5 py-0.5 rounded text-xs font-medium bg-yellow-100 text-yellow-700">中</span>
+                    {% else %}
+                    <span class="shrink-0 mt-0.5 px-1.5 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-600">低</span>
+                    {% endif %}
+                    <span><span class="font-medium">{{ rec.get('action', '') }}</span>{% if rec.get('reason') %} — {{ rec.reason }}{% endif %}</span>
+                {% else %}
+                    <span>• {{ rec }}</span>
+                {% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+    </div>
+    {% endif %}
+
+    <!-- 需人工確認 -->
+    {% if r.manual_review_items %}
+    <div class="bg-orange-50 border border-orange-200 rounded-lg p-4">
+        <h3 class="font-semibold text-orange-800 mb-2 flex items-center gap-1.5">
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 shrink-0" aria-hidden="true" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z"/></svg>
+            需人工確認
+        </h3>
+        <ul class="space-y-1">
+            {% for item in r.manual_review_items %}
+            <li class="text-sm text-orange-700">
+                <span class="font-medium">{{ item.item }}</span> - {{ item.reason }}
+            </li>
+            {% endfor %}
+        </ul>
+    </div>
+    {% endif %}
+
+    <p class="text-xs text-gray-500 text-center">
+        本報告由 LLM 根據提供資料分析，正式畢業資格仍以系辦/教務處認定為準。
+    </p>
+</div>
+
+<script>
+function graduationApp() {
+    return {
+        expandedRequirements: {},
+        init() {},
+        toggleRequirement(index) {
+            this.expandedRequirements[index] = !this.expandedRequirements[index];
+        },
+        isRequirementExpanded(index) {
+            return !!this.expandedRequirements[index];
+        },
+    };
+}
+</script>
