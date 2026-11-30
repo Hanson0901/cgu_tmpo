@@ -8,13 +8,21 @@
 
 首頁與 catalog 是不同網域。第一次在新瀏覽器使用時，請先開啟 `catalog.cgu.edu.tw/stugrade` 或 `/stucourse` 讀取一次，腳本會保存學生識別供 iCGU 首頁使用；之後回首頁重新整理即可顯示畢業資料。
 
-入口是已把計算器與 seed 規則打包好的單檔。若修改 `src/` 或 `data/`，在 `CGU-Course-Selector-Web` 目錄重新建置：
+入口是已把計算器、seed 規則與外部 SQLite 載入器打包好的單檔。若修改 `src/` 或 `data/`，在 `CGU-Course-Selector-Web` 目錄重新建置：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\userscript\build.ps1
 ```
 
 腳本需要 `catalog.cgu.edu.tw` 的跨網域讀取權限；油猴管理器若顯示 `@connect` 授權提示，請允許該網域。若未登入或 API token 失效，面板會顯示錯誤並提供重新讀取按鈕。
+
+在「設定」填入外部規則資料 URL 後按「載入外部規則」，腳本會用 sql.js 讀取 JSON、SQL dump 或 SQLite 檔案。此專案的可直接使用網址為：
+
+```text
+https://raw.githubusercontent.com/Hanson0901/cgu_tmpo/main/CGU-Course-Selector-Web/userscript/data/graduation-rules.sqlite
+```
+
+URL 會保存於 Tampermonkey 的 userscript 儲存區；載入失敗時仍保留內建 seed。`data/graduation-rules.sqlite` 已合併通用規則、24 個系所規則、各學年度課程資料與通識課程表。課程列的 `parser_status` 只有 `parsed`、`reviewed`、`downloaded` 會參與計算，`needs_review` 只供資料稽核。
 
 成績 API 的歷史課程通常沒有課程類別欄位，因此規則會用官方通識課程表的課名對照核心課程與五個多元領域；未分類課程不會被算成多元領域。更新腳本後若曾匯入舊規則，請在「設定」按「恢復內建 seed」再重新整理。
 
@@ -46,3 +54,12 @@ python3 userscript/data/build_department_rules.py
 ```
 
 SQLite 載入順序：先 `graduation-rules.sql`（schema 與校定規則），再 `graduation-rules-departments.sql`。各系規則以 115 學年科目表作為 112 學年起的預設（資工系 112–114 仍用原本規則）；舊入學年度請以當年科目表覆核。
+
+更新 SQLite 時使用 Python conda 環境 `py3_10` 執行：
+
+```powershell
+conda run -n py3_10 python userscript/data/build_external_database.py
+powershell -ExecutionPolicy Bypass -File .\userscript\build.ps1
+```
+
+在 `catalog.cgu.edu.tw`，助手會固定在右側，原課程頁保留在左側；在 `i.cgu.edu.tw` 則使用浮動面板。

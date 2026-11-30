@@ -1,14 +1,15 @@
-// ==UserScript==
+﻿// ==UserScript==
 // @name         CGU iCGU Course Helper
 // @namespace    https://github.com/Wei-ChengTW/CGU-Course-Selector-Web
-// @version      0.2.2
-// @description  Add schedule preview, graduation progress and course discussion links to iCGU
+// @version      0.4.2
+// @description  Add schedule preview, graduation progress, external SQLite rules and course discussion links to iCGU/catalog
 // @match        https://i.cgu.edu.tw/*
 // @match        https://catalog.cgu.edu.tw/*
-// @connect      catalog.cgu.edu.tw
+// @require      https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @connect      *
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -509,11 +510,402 @@
   };
 });
 
+/*
+ * External graduation-rule loader.
+ *
+ * The loader deliberately returns the same { rules: [...] } shape as the
+ * embedded seed.  A public endpoint may serve JSON, a SQLite database, or a
+ * SQL dump.  SQL/SQLite support is optional at runtime: the userscript keeps
+ * its embedded seed when sql.js is unavailable or the remote document fails.
+ */
+(function (root) {
+  'use strict';
+
+  var SQL_JS_WASM = 'https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.wasm';
+
+  function text(value) { return String(value == null ? '' : value).trim(); }
+  function first() {
+    for (var i = 0; i < arguments.length; i += 1) {
+      if (arguments[i] !== undefined && arguments[i] !== null && arguments[i] !== '') return arguments[i];
+    }
+    return '';
+  }
+  function asNumber(value, fallback) {
+    if (typeof value === 'number' && isFinite(value)) return value;
+    var match = text(value).match(/-?\d+(?:\.\d+)?/);
+    return match ? Number(match[0]) : (fallback === undefined ? 0 : fallback);
+  }
+  function asBool(value) {
+    return value === true || value === 1 || value === '1' || /^(true|yes|y)$/i.test(text(value));
+  }
+  function decode(buffer) {
+    if (typeof TextDecoder !== 'undefined') return new TextDecoder('utf-8').decode(new Uint8Array(buffer));
+    var bytes = new Uint8Array(buffer), output = '';
+    for (var i = 0; i < bytes.length; i += 1) output += String.fromCharCode(bytes[i]);
+    try { return decodeURIComponent(escape(output)); } catch (_) { return output; }
+  }
+  function isArrayBuffer(value) {
+    return value && (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]');
+  }
+  function normalisePayload(value) {
+    if (value && value.rules && Array.isArray(value.rules)) return value;
+    if (Array.isArray(value)) return { rules: value };
+    if (value && value.data && Array.isArray(value.data.rules)) return value.data;
+    throw new Error('外部資料沒有可用的 rules 陣列');
+  }
+
+  function sqlRows(db, sql) {
+    try {
+      var result = db.exec(sql);
+      if (!result || !result.length) return [];
+      var table = result[0];
+      return table.values.map(function (values) {
+        var row = {};
+        table.columns.forEach(function (column, index) { row[column] = values[index]; });
+        return row;
+      });
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function usableCurriculumRow(item) {
+    var status = text(first(item && item.parser_status, 'parsed')).toLowerCase();
+    return ['parsed', 'reviewed', 'downloaded'].indexOf(status) >= 0;
+  }
+
+  function curriculumKey(value) {
+    return text(value).toLocaleLowerCase().replace(/[\s　\-_－—–:：]/g, '');
+  }
+
+  function curriculumCategoryMatches(rule, category) {
+    var wanted = curriculumKey(category);
+    if (!wanted || !rule || !rule.categories || !rule.categories.length) return false;
+    return rule.categories.some(function (value) {
+      var candidate = curriculumKey(value);
+      return candidate === wanted || candidate.indexOf(wanted) >= 0 || wanted.indexOf(candidate) >= 0;
+    });
+  }
+
+  function curriculumDomainKey(rule, domain) {
+    var wanted = curriculumKey(domain);
+    if (!wanted || !rule || !rule.domainCourses) return '';
+    var keys = Object.keys(rule.domainCourses);
+    var direct = keys.find(function (value) {
+      var candidate = curriculumKey(value);
+      return candidate === wanted || candidate.indexOf(wanted) >= 0 || wanted.indexOf(candidate) >= 0;
+    });
+    if (direct) return direct;
+    // The official general-education PDFs use longer labels than the seed.
+    // Match their stable subject words to the seed's shorter domain labels.
+    var aliases = [
+      { tokens: ['藝術', '人文'], labels: ['人文藝術'] },
+      { tokens: ['公民', '社會'], labels: ['社會科學'] },
+      { tokens: ['自然'], labels: ['自然科學'] },
+      { tokens: ['運算'], labels: ['運算思維'] },
+      { tokens: ['跨域', '實踐'], labels: ['跨域學習與實踐'] }
+    ];
+    var alias = aliases.find(function (item) {
+      return item.tokens.some(function (token) { return wanted.indexOf(curriculumKey(token)) >= 0; });
+    });
+    if (!alias) return '';
+    return keys.find(function (value) {
+      return alias.labels.some(function (label) {
+        var candidate = curriculumKey(value), wantedLabel = curriculumKey(label);
+        return candidate === wantedLabel || candidate.indexOf(wantedLabel) >= 0 || wantedLabel.indexOf(candidate) >= 0;
+      });
+    }) || '';
+  }
+
+  function appendUnique(list, value) {
+    value = text(value);
+    if (value && list.indexOf(value) < 0) list.push(value);
+  }
+
+  function rulesFromDatabase(db) {
+    var curriculumRuleRows = sqlRows(db, 'SELECT * FROM curriculum_requirements');
+    var ruleRows = sqlRows(db, 'SELECT * FROM graduation_rules');
+    // Keep the reviewed seed (total/core/general rules) and append
+    // year-specific curriculum rows.  A curriculum import is provisional and
+    // must not hide the hand-reviewed rules merely because its table exists.
+    if (curriculumRuleRows.length) ruleRows = ruleRows.concat(curriculumRuleRows);
+    var departments = sqlRows(db, 'SELECT * FROM departments');
+    var terms = sqlRows(db, 'SELECT * FROM admission_terms');
+    var categories = sqlRows(db, 'SELECT * FROM rule_categories');
+    var excludedDepartments = sqlRows(db, 'SELECT * FROM rule_excluded_departments');
+    var domains = sqlRows(db, 'SELECT * FROM rule_domains');
+    var domainCourses = sqlRows(db, 'SELECT * FROM rule_domain_courses');
+    var courses = sqlRows(db, 'SELECT * FROM rule_courses');
+    var aliases = sqlRows(db, 'SELECT * FROM department_aliases');
+    var replacements = sqlRows(db, 'SELECT * FROM rule_replaces');
+    var curriculumCourses = sqlRows(db, 'SELECT * FROM curriculum_courses');
+    if (!ruleRows.length && curriculumCourses.length) {
+      // A course-only import is still useful before the reviewer has written
+      // curriculum_requirements.  Build provisional credit rules by year,
+      // department and category.  Rows marked needs_review are excluded here;
+      // they remain available in curriculum_courses for audit/review and must
+      // not inflate a student's effective credits.
+      var groups = {};
+      curriculumCourses.forEach(function (item) {
+        var parserStatus = text(first(item.parser_status, 'parsed')).toLowerCase();
+        if (['parsed', 'reviewed', 'downloaded'].indexOf(parserStatus) < 0) return;
+        var year = text(item.academic_year) || 'unknown';
+        var department = text(item.department_id) || '*';
+        var category = text(item.category) || text(item.requirement_type) || '未分類';
+        var groupKey = [year, department, category].join('|');
+        var group = groups[groupKey] || (groups[groupKey] = {
+          year: year, department: department, category: category,
+          names: {}, credits: 0
+        });
+        var name = text(item.course_name);
+        var credit = asNumber(item.credits, 0);
+        if (name && (group.names[name] == null || credit > group.names[name])) {
+          if (group.names[name] != null) group.credits -= group.names[name];
+          group.names[name] = credit;
+          group.credits += credit;
+        }
+      });
+      ruleRows = Object.keys(groups).map(function (groupKey) {
+        var group = groups[groupKey];
+        return {
+          id: 'curriculum-' + group.year + '-' + Object.keys(groups).indexOf(groupKey),
+          academic_year: group.year,
+          department_id: group.department,
+          label: group.year + ' ' + group.department + ' ' + group.category,
+          kind: 'credits',
+          required_credits: group.credits,
+          same_department: group.department !== '*',
+          _curriculum_names: Object.keys(group.names)
+        };
+      });
+    }
+    if (!ruleRows.length) throw new Error('資料庫找不到 graduation_rules 或 curriculum_courses');
+    var departmentById = {};
+    var termById = {};
+    var aliasesByDepartment = {};
+    departments.forEach(function (row) { departmentById[text(row.id)] = text(first(row.name, row.label)); });
+    terms.forEach(function (row) { termById[text(row.id)] = row; });
+    aliases.forEach(function (row) {
+      var departmentId = text(first(row.department_id, row.departmentId));
+      var alias = text(first(row.alias, row.name));
+      if (departmentId && alias) (aliasesByDepartment[departmentId] || (aliasesByDepartment[departmentId] = [])).push(alias);
+    });
+    var output = ruleRows.map(function (row) {
+      var ruleId = text(row.id);
+      var rule = {
+        id: ruleId,
+        label: text(first(row.label, row.name, ruleId)),
+        type: text(first(row.kind, row.type, 'credits')),
+        requiredCredits: asNumber(first(row.required_credits, row.requiredCredits), 0),
+        minDomains: asNumber(first(row.min_domains, row.minDomains), 0),
+        minCreditsPerDomain: asNumber(first(row.min_credits_per_domain, row.minCreditsPerDomain), 0),
+        sameDepartment: asBool(first(row.same_department, row.sameDepartment)),
+        countInProgress: asBool(first(row.count_in_progress, row.countInProgress)),
+        countPlanned: asBool(first(row.count_planned, row.countPlanned)),
+        departments: [],
+        categories: [],
+        domainCourses: {}
+      };
+      var departmentId = text(first(row.department_id, row.departmentId, '*'));
+      if (!departmentId || departmentId === '*' || departmentId.toLowerCase() === 'all') {
+        rule.departments = ['*'];
+      } else {
+        rule.departments = [departmentById[departmentId] || departmentId].concat(aliasesByDepartment[departmentId] || []);
+      }
+      var program = text(first(row.program, row.program_id, row.programId));
+      if (program) rule.program = program;
+      if (Array.isArray(row._curriculum_names) && row._curriculum_names.length) {
+        rule.includeCourseNamesExact = row._curriculum_names.slice();
+      }
+      var termId = text(first(row.admission_term_id, row.admissionTermId, '*'));
+      var term = termById[termId];
+      if (termId && termId !== '*' && term) {
+        var minYear = asNumber(first(term.start_year, term.startYear), null);
+        var maxYear = asNumber(first(term.end_year, term.endYear), null);
+        var admission = {};
+        if (minYear != null && minYear > 0) admission.minYear = minYear;
+        if (maxYear != null && maxYear > 0) admission.maxYear = maxYear;
+        if (term.label && !Object.keys(admission).length) admission.terms = [text(term.label)];
+        if (Object.keys(admission).length) rule.admission = admission;
+      }
+      if (!rule.admission && row.academic_year != null && text(row.academic_year)) {
+        rule.admission = { terms: [text(row.academic_year)] };
+      }
+      categories.filter(function (item) { return text(item.rule_id) === ruleId; }).forEach(function (item) {
+        var category = text(item.category);
+        if (category) rule.categories.push(category);
+      });
+      excludedDepartments.filter(function (item) { return text(item.rule_id) === ruleId; }).forEach(function (item) {
+        var department = text(item.department);
+        if (department) (rule.excludeDepartments || (rule.excludeDepartments = [])).push(department);
+      });
+      var ruleDomainRows = domains.filter(function (item) { return text(item.rule_id) === ruleId; });
+      ruleDomainRows.forEach(function (item) {
+        var domainId = text(item.domain_id);
+        var domain = text(first(item.label, domainId));
+        var names = domainCourses.filter(function (course) {
+          return text(course.rule_id) === ruleId && text(course.domain_id) === domainId;
+        }).map(function (course) { return text(course.course_name); }).filter(Boolean);
+        rule.domainCourses[domain] = names;
+      });
+      if (ruleDomainRows.some(function (item) { return !asBool(first(item.counted, 1)); })) {
+        rule.countedDomains = ruleDomainRows.filter(function (item) { return asBool(first(item.counted, 1)); }).map(function (item) {
+          return text(first(item.label, item.domain_id));
+        }).filter(Boolean);
+      }
+      var replaced = replacements.filter(function (item) { return text(item.rule_id) === ruleId; }).map(function (item) {
+        return text(first(item.replaced_rule_id, item.replacedRuleId));
+      }).filter(Boolean);
+      if (replaced.length) rule.replaces = replaced;
+      // A reviewed curriculum table may store categories and domains directly
+      // on course rows instead of duplicating the normalised rule_* tables.
+      var curriculumForRule = curriculumCourses.filter(function (item) {
+        return text(item.rule_id) === ruleId && usableCurriculumRow(item);
+      });
+      if (!Object.keys(rule.domainCourses).length) {
+        curriculumForRule.forEach(function (item) {
+          var domain = text(item.domain);
+          var name = text(item.course_name);
+          if (domain && name) (rule.domainCourses[domain] || (rule.domainCourses[domain] = [])).push(name);
+        });
+      }
+      if (!rule.categories.length) {
+        curriculumForRule.forEach(function (item) {
+          var category = text(item.category);
+          if (category && rule.categories.indexOf(category) < 0) rule.categories.push(category);
+        });
+      }
+      if (!rule.requiredCredits && curriculumForRule.length) {
+        var byName = {};
+        curriculumForRule.forEach(function (item) {
+          var name = text(item.course_name);
+          if (name && byName[name] == null) byName[name] = asNumber(item.credits, 0);
+        });
+        rule.requiredCredits = Object.keys(byName).reduce(function (sum, name) { return sum + byName[name]; }, 0);
+      }
+      courses.filter(function (item) { return text(item.rule_id) === ruleId; }).forEach(function (item) {
+        var name = text(item.course_name), mode = text(first(item.mode, 'include'));
+        if (!name) return;
+        var field = mode === 'include_exact' ? 'includeCourseNamesExact' :
+          mode === 'exclude_always' ? 'excludeCourseNamesAlways' :
+          mode === 'exclude' ? 'excludeCourseNames' : 'includeCourseNames';
+        (rule[field] || (rule[field] = [])).push(name);
+      });
+      if (!rule.includeCourseNamesExact && !rule.includeCourseNames && curriculumForRule.length) {
+        rule.includeCourseNamesExact = curriculumForRule.map(function (item) { return text(item.course_name); }).filter(Boolean);
+      }
+      if (row.source_url || row.source_note) rule.notes = text(first(row.source_note, row.source_url));
+      return rule;
+    });
+    // Parsed curriculum rows are the authoritative course-name/domain index
+    // for external databases.  Seed rules still provide the reviewed credit
+    // thresholds; these rows fill in names that historical grade APIs omit
+    // from their classification fields.  Department rows without a mapped
+    // department are deliberately skipped for same-department rules.
+    var usableCurriculum = curriculumCourses.filter(usableCurriculumRow).filter(function (item) {
+      return text(item.course_name);
+    });
+    if (usableCurriculum.length) {
+      output.forEach(function (rule) {
+        usableCurriculum.forEach(function (item) {
+          if (!curriculumCategoryMatches(rule, item.category)) return;
+          if (rule.sameDepartment && !text(item.department_id)) return;
+          var name = text(item.course_name);
+          appendUnique(rule.includeCourseNamesExact || (rule.includeCourseNamesExact = []), name);
+          var domainKey = curriculumDomainKey(rule, item.domain);
+          if (domainKey) {
+            var domainList = rule.domainCourses[domainKey] || (rule.domainCourses[domainKey] = []);
+            appendUnique(domainList, name);
+          }
+        });
+      });
+    }
+    return { rules: output, source: 'external-sqlite' };
+  }
+
+  function getSqlJs() {
+    var init = root.initSqlJs || (typeof initSqlJs === 'function' ? initSqlJs : null);
+    if (typeof init === 'function') {
+      return init({ locateFile: function () { return SQL_JS_WASM; } });
+    }
+    return Promise.reject(new Error('未載入 sql.js；請確認腳本的 @require 可以連線到 CDN'));
+  }
+
+  function parseDocument(buffer, contentType, sourceUrl) {
+    var bytes = new Uint8Array(buffer);
+    var isSqlite = bytes.length >= 15 && decode(bytes.slice(0, 15).buffer).indexOf('SQLite format 3') === 0;
+    var lowerType = text(contentType).toLowerCase();
+    var lowerUrl = text(sourceUrl).toLowerCase().split('?')[0];
+    var looksJson = /json/.test(lowerType) || /\.json$/.test(lowerUrl);
+    var looksSql = /sql/.test(lowerType) || /\.sql$/.test(lowerUrl);
+    if (!isSqlite && (looksJson || (!looksSql && /^[\s\[{]/.test(decode(buffer))))) {
+      try { return Promise.resolve(normalisePayload(JSON.parse(decode(buffer)))); } catch (_) { /* try SQL below */ }
+    }
+    if (!isSqlite && looksSql) {
+      return getSqlJs().then(function (SQL) {
+        var db = new SQL.Database();
+        db.exec(decode(buffer));
+        return rulesFromDatabase(db);
+      });
+    }
+    return getSqlJs().then(function (SQL) {
+      var db = new SQL.Database(isSqlite ? bytes : undefined);
+      if (!isSqlite) db.exec(decode(buffer));
+      return rulesFromDatabase(db);
+    });
+  }
+
+  function request(url) {
+    return new Promise(function (resolve, reject) {
+      var gmRequest = root.GM_xmlhttpRequest || (typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : null);
+      if (typeof gmRequest === 'function') {
+        gmRequest({
+          method: 'GET', url: url, responseType: 'arraybuffer', timeout: 30000,
+          headers: { Accept: 'application/json, application/sqlite, text/plain, */*' },
+          onload: function (response) {
+            if (response.status < 200 || response.status >= 300) return reject(new Error('外部規則 HTTP ' + response.status));
+            var buffer = response.response;
+            if (!isArrayBuffer(buffer)) buffer = new TextEncoder().encode(response.responseText || '').buffer;
+            resolve({ buffer: buffer, contentType: response.responseHeaders || '' });
+          },
+          onerror: function () { reject(new Error('外部規則網路錯誤')); },
+          ontimeout: function () { reject(new Error('外部規則下載逾時')); }
+        });
+        return;
+      }
+      fetch(url, { credentials: 'omit' }).then(function (response) {
+        if (!response.ok) throw new Error('外部規則 HTTP ' + response.status);
+        return response.arrayBuffer().then(function (buffer) {
+          return { buffer: buffer, contentType: response.headers.get('content-type') || '' };
+        });
+      }).then(resolve).catch(reject);
+    });
+  }
+
+  root.CGURulesLoader = {
+    load: function (url) {
+      url = text(url);
+      if (!/^https?:\/\//i.test(url)) return Promise.reject(new Error('外部規則 URL 必須是 http(s)'));
+      return request(url).then(function (document) {
+        return parseDocument(document.buffer, document.contentType, url).then(function (payload) {
+          var result = normalisePayload(payload);
+          result.url = url;
+          result.loadedAt = new Date().toISOString();
+          return result;
+        });
+      });
+    },
+    fromDatabase: rulesFromDatabase
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
 (function () {
   'use strict';
 
   var Calculator = (typeof globalThis !== 'undefined' && globalThis.CGUGraduationCalculator) ||
     (typeof CGUGraduationCalculator !== 'undefined' ? CGUGraduationCalculator : null);
+  var RulesLoader = (typeof globalThis !== 'undefined' && globalThis.CGURulesLoader) ||
+    (typeof CGURulesLoader !== 'undefined' ? CGURulesLoader : null);
   var DEFAULT_RULES = {
   "schemaVersion": 1,
   "source": "https://www.cgu.edu.tw/freshman/Contents?nodeId=19531",
@@ -5003,12 +5395,13 @@
 ;
   var API = 'https://catalog.cgu.edu.tw/IsService/api/';
   var STORE = 'cgu-course-helper-settings-v1';
+  var DEFAULT_RULES_URL = 'https://raw.githubusercontent.com/Hanson0901/cgu_tmpo/main/CGU-Course-Selector-Web/userscript/data/graduation-rules.sqlite';
   var STUDENT_STORE = STORE + ':student-id';
   var DAYS = ['一', '二', '三', '四', '五', '六'];
   var PERIODS = Array.from({ length: 14 }, function (_, i) { return i + 1; });
   var DAY_MAP = { '1': '一', '2': '一', '3': '二', '4': '三', '5': '四', '6': '五', '7': '六', '日': '日', '天': '日' };
   var state = {
-    open: false,
+    open: location.hostname === 'catalog.cgu.edu.tw',
     tab: 'schedule',
     busy: false,
     error: '',
@@ -5025,7 +5418,11 @@
     includeInProgress: false,
     domainChoices: {},
     honors: false,
-    lastLoadedAt: null
+    lastLoadedAt: null,
+    externalRulesUrl: DEFAULT_RULES_URL,
+    rulesLoading: false,
+    rulesError: '',
+    rulesLoadedAt: null
   };
 
   function readSettings() {
@@ -5049,6 +5446,9 @@
     state.includeInProgress = value.includeInProgress === true;
     state.domainChoices = value.domainChoices || {};
     state.honors = value.honors === true;
+    state.externalRulesUrl = Object.prototype.hasOwnProperty.call(value, 'externalRulesUrl')
+      ? text(value.externalRulesUrl) : DEFAULT_RULES_URL;
+    state.rulesLoadedAt = value.rulesLoadedAt || null;
     if (value.ruleSource) state.ruleSource = value.ruleSource;
     if (value.ruleSource === '使用者匯入' && Array.isArray(value.rules) && value.rules.length) {
       state.rules = value.rules;
@@ -5063,7 +5463,9 @@
       domainChoices: state.domainChoices,
       honors: state.honors,
       ruleSource: state.ruleSource,
-      rules: state.rules
+      rules: state.rules,
+      externalRulesUrl: state.externalRulesUrl,
+      rulesLoadedAt: state.rulesLoadedAt
     };
     localStorage.setItem(STORE, JSON.stringify(value));
     try { if (typeof GM_setValue === 'function') GM_setValue(STORE, value); } catch (_) { /* ignore unavailable GM storage */ }
@@ -5600,6 +6002,37 @@
       programs: state.honors ? ['honors'] : []
     });
   }
+  function loadExternalRules(auto) {
+    var url = text(state.externalRulesUrl);
+    if (!url) {
+      state.rulesError = '請先輸入外部規則資料 URL。';
+      if (!auto) render();
+      return Promise.resolve(false);
+    }
+    if (!RulesLoader || typeof RulesLoader.load !== 'function') {
+      state.rulesError = '外部規則載入器尚未載入。請重新安裝建置後的腳本。';
+      if (!auto) render();
+      return Promise.resolve(false);
+    }
+    state.rulesLoading = true;
+    state.rulesError = '';
+    render();
+    return RulesLoader.load(url).then(function (payload) {
+      var rules = payload && Array.isArray(payload.rules) ? payload.rules : [];
+      if (!rules.length) throw new Error('外部資料沒有可用規則');
+      state.rules = rules;
+      state.ruleSource = '外部資料庫';
+      state.rulesLoadedAt = payload.loadedAt || new Date().toISOString();
+      saveSettings();
+      return true;
+    }).catch(function (error) {
+      state.rulesError = error && error.message ? error.message : '外部規則載入失敗';
+      return false;
+    }).finally(function () {
+      state.rulesLoading = false;
+      render();
+    });
+  }
   function percent(value) { return Math.round(Math.max(0, Math.min(1, Number(value) || 0)) * 100); }
   function discussionLinks(course) {
     var q = encodeURIComponent(text(course.name) + ' ' + text(course.raw && course.raw.CALL_ID));
@@ -5612,11 +6045,13 @@
   function ensurePanel() {
     var root = document.getElementById('cgu-course-helper');
     if (root) return root;
-    root = document.createElement('aside'); root.id = 'cgu-course-helper'; root.setAttribute('aria-label', 'CGU 選課助手');
+    var isCatalog = location.hostname === 'catalog.cgu.edu.tw';
+    root = document.createElement('aside'); root.id = 'cgu-course-helper'; root.className = isCatalog ? 'cgu-catalog-dock' : ''; root.setAttribute('aria-label', 'CGU 選課助手');
     root.innerHTML = '<button class="cgu-fab" type="button">CGU 助手</button><section class="cgu-box" hidden><header><strong>CGU 選課助手</strong><span class="cgu-header-actions"><button data-action="refresh" type="button" title="重新讀取">↻</button><button data-action="close" type="button" title="關閉">×</button></span></header><nav class="cgu-tabs"><button data-tab="schedule" type="button">課表</button><button data-tab="graduation" type="button">畢業門檻</button><button data-tab="links" type="button">討論連結</button><button data-tab="settings" type="button">設定</button></nav><div class="cgu-body"></div></section>';
     document.body.appendChild(root);
     var style = document.createElement('style');
-    style.textContent = '#cgu-course-helper{all:initial;position:fixed;z-index:2147483647;right:18px;bottom:18px;font:14px/1.45 Arial,"Microsoft JhengHei",sans-serif;color:#243447}#cgu-course-helper *{box-sizing:border-box}#cgu-course-helper button{font:inherit}.cgu-fab{border:0;border-radius:999px;background:#e39800;color:#222;padding:10px 16px;box-shadow:0 3px 12px #0004;cursor:pointer}.cgu-box{position:absolute;right:0;bottom:52px;width:min(600px,calc(100vw - 36px));max-height:82vh;overflow:auto;background:#fff;border:1px solid #d1c7ac;border-radius:12px;box-shadow:0 8px 30px #0004}.cgu-box header{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:#e39800}.cgu-header-actions button{border:0;background:transparent;font-size:20px;cursor:pointer;margin-left:8px}.cgu-tabs{display:flex;border-bottom:1px solid #ddd}.cgu-tabs button{flex:1;border:0;background:#fff;padding:9px 3px;cursor:pointer;color:#475467}.cgu-tabs button.active{color:#a15c00;border-bottom:2px solid #e39800;font-weight:bold}.cgu-body{padding:12px}.cgu-card{border:1px solid #ddd;border-radius:8px;margin:7px 0;padding:9px}.cgu-muted{color:#667085;font-size:12px}.cgu-warn{color:#a15c00}.cgu-ok{color:#087443}.cgu-grid{display:grid;grid-template-columns:40px repeat(6,minmax(55px,1fr));font-size:11px;min-width:500px}.cgu-grid>div{min-height:34px;padding:3px;border:1px solid #eee;overflow-wrap:anywhere}.cgu-grid .head{background:#f3ead7;font-weight:bold;text-align:center;min-height:24px}.cgu-cell-course{display:block;background:#fff2cc;border-left:3px solid #e39800;border-radius:3px;padding:2px;margin:1px 0}.cgu-cell-conflict{background:#ffd9d9;border-left-color:#d92d20}.cgu-bar{height:8px;background:#eee;border-radius:5px;overflow:hidden;margin-top:5px}.cgu-bar span{display:block;height:100%;background:#e39800}.cgu-links a{display:inline-block;margin:4px 8px 4px 0;color:#175cd3;text-decoration:underline}.cgu-form label{display:block;margin:8px 0}.cgu-form input[type=text],.cgu-form select{width:100%;border:1px solid #cfd4dc;border-radius:5px;padding:6px}.cgu-form button,.cgu-import{border:1px solid #c48400;background:#fff7e6;border-radius:5px;padding:6px 9px;cursor:pointer}.cgu-scroll{overflow-x:auto}.cgu-status{font-size:12px;padding:6px 0}.cgu-card>summary{cursor:pointer;list-style:none}.cgu-card>summary::-webkit-details-marker{display:none}.cgu-card>summary b::after{content:" ▸";color:#667085}.cgu-card[open]>summary b::after{content:" ▾"}.cgu-list{margin:4px 0 8px;padding-left:18px;font-size:12px}.cgu-list select{font:inherit;max-width:180px}';
+    style.textContent = ':root{--cgu-dock-width:clamp(380px,42vw,620px)}body.cgu-catalog-split{margin-right:var(--cgu-dock-width)!important}#cgu-course-helper{all:initial;position:fixed;z-index:2147483647;right:18px;bottom:18px;font:14px/1.45 Arial,"Microsoft JhengHei",sans-serif;color:#243447}#cgu-course-helper *{box-sizing:border-box}#cgu-course-helper button{font:inherit}.cgu-fab{border:0;border-radius:999px;background:#e39800;color:#222;padding:10px 16px;box-shadow:0 3px 12px #0004;cursor:pointer}.cgu-box{position:absolute;right:0;bottom:52px;width:min(600px,calc(100vw - 36px));max-height:82vh;overflow:auto;background:#fff;border:1px solid #d1c7ac;border-radius:12px;box-shadow:0 8px 30px #0004}.cgu-box header{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:#e39800}.cgu-header-actions button{border:0;background:transparent;font-size:20px;cursor:pointer;margin-left:8px}.cgu-tabs{display:flex;border-bottom:1px solid #ddd}.cgu-tabs button{flex:1;border:0;background:#fff;padding:9px 3px;cursor:pointer;color:#475467}.cgu-tabs button.active{color:#a15c00;border-bottom:2px solid #e39800;font-weight:bold}.cgu-body{padding:12px}.cgu-card{border:1px solid #ddd;border-radius:8px;margin:7px 0;padding:9px}.cgu-muted{color:#667085;font-size:12px}.cgu-warn{color:#a15c00}.cgu-ok{color:#087443}.cgu-grid{display:grid;grid-template-columns:40px repeat(6,minmax(55px,1fr));font-size:11px;min-width:500px}.cgu-grid>div{min-height:34px;padding:3px;border:1px solid #eee;overflow-wrap:anywhere}.cgu-grid .head{background:#f3ead7;font-weight:bold;text-align:center;min-height:24px}.cgu-cell-course{display:block;background:#fff2cc;border-left:3px solid #e39800;border-radius:3px;padding:2px;margin:1px 0}.cgu-cell-conflict{background:#ffd9d9;border-left-color:#d92d20}.cgu-bar{height:8px;background:#eee;border-radius:5px;overflow:hidden;margin-top:5px}.cgu-bar span{display:block;height:100%;background:#e39800}.cgu-links a{display:inline-block;margin:4px 8px 4px 0;color:#175cd3;text-decoration:underline}.cgu-form label{display:block;margin:8px 0}.cgu-form input[type=text],.cgu-form select{width:100%;border:1px solid #cfd4dc;border-radius:5px;padding:6px}.cgu-form button,.cgu-import{border:1px solid #c48400;background:#fff7e6;border-radius:5px;padding:6px 9px;cursor:pointer}.cgu-scroll{overflow-x:auto}.cgu-status{font-size:12px;padding:6px 0}.cgu-catalog-dock{top:0!important;right:0!important;bottom:0!important;width:var(--cgu-dock-width);height:100vh}.cgu-catalog-dock .cgu-fab{display:none}.cgu-catalog-dock .cgu-box{position:absolute;inset:0;width:100%;max-height:none;border-radius:0;box-shadow:-5px 0 22px #0003}.cgu-catalog-dock .cgu-body{height:calc(100vh - 104px);overflow:auto}.cgu-card>summary{cursor:pointer;list-style:none}.cgu-card>summary::-webkit-details-marker{display:none}.cgu-card>summary b::after{content:" ▸";color:#667085}.cgu-card[open]>summary b::after{content:" ▾"}.cgu-list{margin:4px 0 8px;padding-left:18px;font-size:12px}.cgu-list select{font:inherit;max-width:180px}';
+    if (isCatalog) document.body.classList.add('cgu-catalog-split');
     document.head.appendChild(style);
     root.querySelector('.cgu-fab').addEventListener('click', function () { state.open = !state.open; root.querySelector('.cgu-box').hidden = !state.open; render(); });
     root.addEventListener('click', function (event) {
@@ -5624,8 +6059,9 @@
       var target = element && element.closest ? element.closest('[data-tab],[data-action]') : null;
       if (!target) return;
       if (target.dataset.tab) { state.tab = target.dataset.tab; render(); }
-      if (target.dataset.action === 'close') { state.open = false; root.querySelector('.cgu-box').hidden = true; }
+      if (target.dataset.action === 'close') { state.open = isCatalog; root.querySelector('.cgu-box').hidden = !state.open; }
       if (target.dataset.action === 'refresh') load();
+      if (target.dataset.action === 'load-external-rules') loadExternalRules(false);
       if (target.dataset.action === 'reset-rules') {
         state.rules = DEFAULT_RULES.rules || DEFAULT_RULES;
         state.ruleSource = '內建 seed';
@@ -5640,6 +6076,7 @@
       if (target.dataset.setting === 'includePlanned') state.includePlanned = target.checked;
       if (target.dataset.setting === 'includeInProgress') state.includeInProgress = target.checked;
       if (target.dataset.setting === 'honors') state.honors = target.checked;
+      if (target.dataset.setting === 'externalRulesUrl') state.externalRulesUrl = target.value;
       if (target.dataset.domainRule) {
         var picks = state.domainChoices[target.dataset.domainRule] = state.domainChoices[target.dataset.domainRule] || {};
         if (target.value) picks[target.dataset.domainCourse] = target.value; else delete picks[target.dataset.domainCourse];
@@ -5729,6 +6166,11 @@
   }
   function departmentOptions() {
     var names = (DEFAULT_RULES.departments || []).map(function (d) { return d.name; });
+    state.rules.forEach(function (rule) {
+      (rule.departments || []).forEach(function (name) {
+        if (name && name !== '*' && names.indexOf(name) < 0) names.push(name);
+      });
+    });
     // 自動偵測或舊設定的名稱不在清單中時仍保留，避免切換分頁就被清掉。
     if (state.department && names.indexOf(state.department) < 0) names.unshift(state.department);
     return '<option value="">請選擇系所</option>' + names.map(function (name) {
@@ -5737,7 +6179,8 @@
   }
   function renderSettings() {
     var termOptions = state.semesters.map(function (item) { var value = String(item.TERMID); var label = first(item.LABEL, item.label, item.ACADMICYEAR && item.ACADMICYEAR + '-' + item.ACADMICTERM, value); return '<option value="' + esc(value) + '" ' + (state.term && String(state.term.TERMID) === value ? 'selected' : '') + '>' + esc(label) + '</option>'; }).join('');
-    return '<form class="cgu-form" onsubmit="return false"><label>讀取學期<select data-setting="term">' + termOptions + '</select></label><label>系所<select data-setting="department">' + departmentOptions() + '</select></label><label>入學學年度/學期<input data-setting="admissionTerm" type="text" value="' + esc(state.admissionTerm) + '" placeholder="例如：112 或 112-1"></label><label><input data-setting="includePlanned" type="checkbox" ' + (state.includePlanned ? 'checked' : '') + '> 把預選課程納入預估</label><label><input data-setting="includeInProgress" type="checkbox" ' + (state.includeInProgress ? 'checked' : '') + '> 把修課中課程納入預估</label><label><input data-setting="honors" type="checkbox" ' + (state.honors ? 'checked' : '') + '> 修讀榮譽學程（目前僅 112 學年度入學規則；學分另計，不併入畢業總學分）</label><label>匯入規則 JSON（格式：{ "rules": [...] }）<input class="cgu-import" data-import-rules="true" type="file" accept="application/json,.json"></label></form><p class="cgu-muted">來源：' + esc(state.ruleSource) + '。完整 SQL schema 位於 userscript/data/graduation-rules.sql，可用 sql.js/SQLite 產生同格式 JSON。</p><button class="cgu-form" data-action="reset-rules" type="button">恢復內建 seed</button>';
+    var externalStatus = state.rulesLoading ? '正在載入…' : (state.rulesError ? state.rulesError : (state.rulesLoadedAt ? '最近載入：' + state.rulesLoadedAt : '尚未載入'));
+    return '<form class="cgu-form" onsubmit="return false"><label>讀取學期<select data-setting="term">' + termOptions + '</select></label><label>系所（可輸入公告上的完整名稱）<input data-setting="department" type="text" value="' + esc(state.department) + '" placeholder="例如：資訊工程學系"></label><label>入學學年度/學期<input data-setting="admissionTerm" type="text" value="' + esc(state.admissionTerm) + '" placeholder="例如：112 或 112-1"></label><label><input data-setting="includePlanned" type="checkbox" ' + (state.includePlanned ? 'checked' : '') + '> 把預選課程納入預估</label><label><input data-setting="includeInProgress" type="checkbox" ' + (state.includeInProgress ? 'checked' : '') + '> 把修課中課程納入預估</label><label><input data-setting="honors" type="checkbox" ' + (state.honors ? 'checked' : '') + '> 修讀榮譽學程（目前僅 112 學年度入學規則；學分另計，不併入畢業總學分）</label><label>外部規則資料 URL（JSON、.sql 或 SQLite .db）<input data-setting="externalRulesUrl" type="text" value="' + esc(state.externalRulesUrl) + '" placeholder="https://raw.githubusercontent.com/Hanson0901/cgu_tmpo/main/CGU-Course-Selector-Web/userscript/data/graduation-rules.sqlite"></label><button data-action="load-external-rules" type="button" ' + (state.rulesLoading ? 'disabled' : '') + '>載入外部規則</button><label>匯入規則 JSON（格式：{ "rules": [...] }）<input class="cgu-import" data-import-rules="true" type="file" accept="application/json,.json"></label></form><p class="cgu-muted">目前來源：' + esc(state.ruleSource) + '。' + esc(externalStatus) + '</p><p class="cgu-muted">SQLite schema／seed：userscript/data/graduation-rules.sql；外部資料失敗時會保留目前規則。</p><button class="cgu-form" data-action="reset-rules" type="button">恢復內建 seed</button>';
   }
   function render() {
     var root = ensurePanel(), box = root.querySelector('.cgu-box'), body = root.querySelector('.cgu-body');
@@ -5756,6 +6199,7 @@
     else body.innerHTML = renderSchedule();
   }
   ensurePanel(); readSettings(); render();
+  if (state.externalRulesUrl) loadExternalRules(true);
   load();
   var lastUrl = location.href, timer = null;
   function routeChanged() {

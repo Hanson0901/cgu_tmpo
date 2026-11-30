@@ -1,0 +1,8 @@
+# Local parser exports and temporary SQLite build files.
+data/*.tmp
+data/*.json
+data/freshman-node-scan*.json
+data/*.pdf
+
+# Local-only import tooling; the published SQLite file is the runtime input.
+tools/

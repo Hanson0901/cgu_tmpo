@@ -3,15 +3,18 @@
 
   var Calculator = (typeof globalThis !== 'undefined' && globalThis.CGUGraduationCalculator) ||
     (typeof CGUGraduationCalculator !== 'undefined' ? CGUGraduationCalculator : null);
+  var RulesLoader = (typeof globalThis !== 'undefined' && globalThis.CGURulesLoader) ||
+    (typeof CGURulesLoader !== 'undefined' ? CGURulesLoader : null);
   var DEFAULT_RULES = __RULES_JSON__;
   var API = 'https://catalog.cgu.edu.tw/IsService/api/';
   var STORE = 'cgu-course-helper-settings-v1';
+  var DEFAULT_RULES_URL = 'https://raw.githubusercontent.com/Hanson0901/cgu_tmpo/main/CGU-Course-Selector-Web/userscript/data/graduation-rules.sqlite';
   var STUDENT_STORE = STORE + ':student-id';
   var DAYS = ['一', '二', '三', '四', '五', '六'];
   var PERIODS = Array.from({ length: 14 }, function (_, i) { return i + 1; });
   var DAY_MAP = { '1': '一', '2': '一', '3': '二', '4': '三', '5': '四', '6': '五', '7': '六', '日': '日', '天': '日' };
   var state = {
-    open: false,
+    open: location.hostname === 'catalog.cgu.edu.tw',
     tab: 'schedule',
     busy: false,
     error: '',
@@ -28,7 +31,11 @@
     includeInProgress: false,
     domainChoices: {},
     honors: false,
-    lastLoadedAt: null
+    lastLoadedAt: null,
+    externalRulesUrl: DEFAULT_RULES_URL,
+    rulesLoading: false,
+    rulesError: '',
+    rulesLoadedAt: null
   };
 
   function readSettings() {
@@ -52,6 +59,9 @@
     state.includeInProgress = value.includeInProgress === true;
     state.domainChoices = value.domainChoices || {};
     state.honors = value.honors === true;
+    state.externalRulesUrl = Object.prototype.hasOwnProperty.call(value, 'externalRulesUrl')
+      ? text(value.externalRulesUrl) : DEFAULT_RULES_URL;
+    state.rulesLoadedAt = value.rulesLoadedAt || null;
     if (value.ruleSource) state.ruleSource = value.ruleSource;
     if (value.ruleSource === '使用者匯入' && Array.isArray(value.rules) && value.rules.length) {
       state.rules = value.rules;
@@ -66,7 +76,9 @@
       domainChoices: state.domainChoices,
       honors: state.honors,
       ruleSource: state.ruleSource,
-      rules: state.rules
+      rules: state.rules,
+      externalRulesUrl: state.externalRulesUrl,
+      rulesLoadedAt: state.rulesLoadedAt
     };
     localStorage.setItem(STORE, JSON.stringify(value));
     try { if (typeof GM_setValue === 'function') GM_setValue(STORE, value); } catch (_) { /* ignore unavailable GM storage */ }
@@ -603,6 +615,37 @@
       programs: state.honors ? ['honors'] : []
     });
   }
+  function loadExternalRules(auto) {
+    var url = text(state.externalRulesUrl);
+    if (!url) {
+      state.rulesError = '請先輸入外部規則資料 URL。';
+      if (!auto) render();
+      return Promise.resolve(false);
+    }
+    if (!RulesLoader || typeof RulesLoader.load !== 'function') {
+      state.rulesError = '外部規則載入器尚未載入。請重新安裝建置後的腳本。';
+      if (!auto) render();
+      return Promise.resolve(false);
+    }
+    state.rulesLoading = true;
+    state.rulesError = '';
+    render();
+    return RulesLoader.load(url).then(function (payload) {
+      var rules = payload && Array.isArray(payload.rules) ? payload.rules : [];
+      if (!rules.length) throw new Error('外部資料沒有可用規則');
+      state.rules = rules;
+      state.ruleSource = '外部資料庫';
+      state.rulesLoadedAt = payload.loadedAt || new Date().toISOString();
+      saveSettings();
+      return true;
+    }).catch(function (error) {
+      state.rulesError = error && error.message ? error.message : '外部規則載入失敗';
+      return false;
+    }).finally(function () {
+      state.rulesLoading = false;
+      render();
+    });
+  }
   function percent(value) { return Math.round(Math.max(0, Math.min(1, Number(value) || 0)) * 100); }
   function discussionLinks(course) {
     var q = encodeURIComponent(text(course.name) + ' ' + text(course.raw && course.raw.CALL_ID));
@@ -615,11 +658,13 @@
   function ensurePanel() {
     var root = document.getElementById('cgu-course-helper');
     if (root) return root;
-    root = document.createElement('aside'); root.id = 'cgu-course-helper'; root.setAttribute('aria-label', 'CGU 選課助手');
+    var isCatalog = location.hostname === 'catalog.cgu.edu.tw';
+    root = document.createElement('aside'); root.id = 'cgu-course-helper'; root.className = isCatalog ? 'cgu-catalog-dock' : ''; root.setAttribute('aria-label', 'CGU 選課助手');
     root.innerHTML = '<button class="cgu-fab" type="button">CGU 助手</button><section class="cgu-box" hidden><header><strong>CGU 選課助手</strong><span class="cgu-header-actions"><button data-action="refresh" type="button" title="重新讀取">↻</button><button data-action="close" type="button" title="關閉">×</button></span></header><nav class="cgu-tabs"><button data-tab="schedule" type="button">課表</button><button data-tab="graduation" type="button">畢業門檻</button><button data-tab="links" type="button">討論連結</button><button data-tab="settings" type="button">設定</button></nav><div class="cgu-body"></div></section>';
     document.body.appendChild(root);
     var style = document.createElement('style');
-    style.textContent = '#cgu-course-helper{all:initial;position:fixed;z-index:2147483647;right:18px;bottom:18px;font:14px/1.45 Arial,"Microsoft JhengHei",sans-serif;color:#243447}#cgu-course-helper *{box-sizing:border-box}#cgu-course-helper button{font:inherit}.cgu-fab{border:0;border-radius:999px;background:#e39800;color:#222;padding:10px 16px;box-shadow:0 3px 12px #0004;cursor:pointer}.cgu-box{position:absolute;right:0;bottom:52px;width:min(600px,calc(100vw - 36px));max-height:82vh;overflow:auto;background:#fff;border:1px solid #d1c7ac;border-radius:12px;box-shadow:0 8px 30px #0004}.cgu-box header{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:#e39800}.cgu-header-actions button{border:0;background:transparent;font-size:20px;cursor:pointer;margin-left:8px}.cgu-tabs{display:flex;border-bottom:1px solid #ddd}.cgu-tabs button{flex:1;border:0;background:#fff;padding:9px 3px;cursor:pointer;color:#475467}.cgu-tabs button.active{color:#a15c00;border-bottom:2px solid #e39800;font-weight:bold}.cgu-body{padding:12px}.cgu-card{border:1px solid #ddd;border-radius:8px;margin:7px 0;padding:9px}.cgu-muted{color:#667085;font-size:12px}.cgu-warn{color:#a15c00}.cgu-ok{color:#087443}.cgu-grid{display:grid;grid-template-columns:40px repeat(6,minmax(55px,1fr));font-size:11px;min-width:500px}.cgu-grid>div{min-height:34px;padding:3px;border:1px solid #eee;overflow-wrap:anywhere}.cgu-grid .head{background:#f3ead7;font-weight:bold;text-align:center;min-height:24px}.cgu-cell-course{display:block;background:#fff2cc;border-left:3px solid #e39800;border-radius:3px;padding:2px;margin:1px 0}.cgu-cell-conflict{background:#ffd9d9;border-left-color:#d92d20}.cgu-bar{height:8px;background:#eee;border-radius:5px;overflow:hidden;margin-top:5px}.cgu-bar span{display:block;height:100%;background:#e39800}.cgu-links a{display:inline-block;margin:4px 8px 4px 0;color:#175cd3;text-decoration:underline}.cgu-form label{display:block;margin:8px 0}.cgu-form input[type=text],.cgu-form select{width:100%;border:1px solid #cfd4dc;border-radius:5px;padding:6px}.cgu-form button,.cgu-import{border:1px solid #c48400;background:#fff7e6;border-radius:5px;padding:6px 9px;cursor:pointer}.cgu-scroll{overflow-x:auto}.cgu-status{font-size:12px;padding:6px 0}.cgu-card>summary{cursor:pointer;list-style:none}.cgu-card>summary::-webkit-details-marker{display:none}.cgu-card>summary b::after{content:" ▸";color:#667085}.cgu-card[open]>summary b::after{content:" ▾"}.cgu-list{margin:4px 0 8px;padding-left:18px;font-size:12px}.cgu-list select{font:inherit;max-width:180px}';
+    style.textContent = ':root{--cgu-dock-width:clamp(380px,42vw,620px)}body.cgu-catalog-split{margin-right:var(--cgu-dock-width)!important}#cgu-course-helper{all:initial;position:fixed;z-index:2147483647;right:18px;bottom:18px;font:14px/1.45 Arial,"Microsoft JhengHei",sans-serif;color:#243447}#cgu-course-helper *{box-sizing:border-box}#cgu-course-helper button{font:inherit}.cgu-fab{border:0;border-radius:999px;background:#e39800;color:#222;padding:10px 16px;box-shadow:0 3px 12px #0004;cursor:pointer}.cgu-box{position:absolute;right:0;bottom:52px;width:min(600px,calc(100vw - 36px));max-height:82vh;overflow:auto;background:#fff;border:1px solid #d1c7ac;border-radius:12px;box-shadow:0 8px 30px #0004}.cgu-box header{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:#e39800}.cgu-header-actions button{border:0;background:transparent;font-size:20px;cursor:pointer;margin-left:8px}.cgu-tabs{display:flex;border-bottom:1px solid #ddd}.cgu-tabs button{flex:1;border:0;background:#fff;padding:9px 3px;cursor:pointer;color:#475467}.cgu-tabs button.active{color:#a15c00;border-bottom:2px solid #e39800;font-weight:bold}.cgu-body{padding:12px}.cgu-card{border:1px solid #ddd;border-radius:8px;margin:7px 0;padding:9px}.cgu-muted{color:#667085;font-size:12px}.cgu-warn{color:#a15c00}.cgu-ok{color:#087443}.cgu-grid{display:grid;grid-template-columns:40px repeat(6,minmax(55px,1fr));font-size:11px;min-width:500px}.cgu-grid>div{min-height:34px;padding:3px;border:1px solid #eee;overflow-wrap:anywhere}.cgu-grid .head{background:#f3ead7;font-weight:bold;text-align:center;min-height:24px}.cgu-cell-course{display:block;background:#fff2cc;border-left:3px solid #e39800;border-radius:3px;padding:2px;margin:1px 0}.cgu-cell-conflict{background:#ffd9d9;border-left-color:#d92d20}.cgu-bar{height:8px;background:#eee;border-radius:5px;overflow:hidden;margin-top:5px}.cgu-bar span{display:block;height:100%;background:#e39800}.cgu-links a{display:inline-block;margin:4px 8px 4px 0;color:#175cd3;text-decoration:underline}.cgu-form label{display:block;margin:8px 0}.cgu-form input[type=text],.cgu-form select{width:100%;border:1px solid #cfd4dc;border-radius:5px;padding:6px}.cgu-form button,.cgu-import{border:1px solid #c48400;background:#fff7e6;border-radius:5px;padding:6px 9px;cursor:pointer}.cgu-scroll{overflow-x:auto}.cgu-status{font-size:12px;padding:6px 0}.cgu-catalog-dock{top:0!important;right:0!important;bottom:0!important;width:var(--cgu-dock-width);height:100vh}.cgu-catalog-dock .cgu-fab{display:none}.cgu-catalog-dock .cgu-box{position:absolute;inset:0;width:100%;max-height:none;border-radius:0;box-shadow:-5px 0 22px #0003}.cgu-catalog-dock .cgu-body{height:calc(100vh - 104px);overflow:auto}.cgu-card>summary{cursor:pointer;list-style:none}.cgu-card>summary::-webkit-details-marker{display:none}.cgu-card>summary b::after{content:" ▸";color:#667085}.cgu-card[open]>summary b::after{content:" ▾"}.cgu-list{margin:4px 0 8px;padding-left:18px;font-size:12px}.cgu-list select{font:inherit;max-width:180px}';
+    if (isCatalog) document.body.classList.add('cgu-catalog-split');
     document.head.appendChild(style);
     root.querySelector('.cgu-fab').addEventListener('click', function () { state.open = !state.open; root.querySelector('.cgu-box').hidden = !state.open; render(); });
     root.addEventListener('click', function (event) {
@@ -627,8 +672,9 @@
       var target = element && element.closest ? element.closest('[data-tab],[data-action]') : null;
       if (!target) return;
       if (target.dataset.tab) { state.tab = target.dataset.tab; render(); }
-      if (target.dataset.action === 'close') { state.open = false; root.querySelector('.cgu-box').hidden = true; }
+      if (target.dataset.action === 'close') { state.open = isCatalog; root.querySelector('.cgu-box').hidden = !state.open; }
       if (target.dataset.action === 'refresh') load();
+      if (target.dataset.action === 'load-external-rules') loadExternalRules(false);
       if (target.dataset.action === 'reset-rules') {
         state.rules = DEFAULT_RULES.rules || DEFAULT_RULES;
         state.ruleSource = '內建 seed';
@@ -643,6 +689,7 @@
       if (target.dataset.setting === 'includePlanned') state.includePlanned = target.checked;
       if (target.dataset.setting === 'includeInProgress') state.includeInProgress = target.checked;
       if (target.dataset.setting === 'honors') state.honors = target.checked;
+      if (target.dataset.setting === 'externalRulesUrl') state.externalRulesUrl = target.value;
       if (target.dataset.domainRule) {
         var picks = state.domainChoices[target.dataset.domainRule] = state.domainChoices[target.dataset.domainRule] || {};
         if (target.value) picks[target.dataset.domainCourse] = target.value; else delete picks[target.dataset.domainCourse];
@@ -732,6 +779,11 @@
   }
   function departmentOptions() {
     var names = (DEFAULT_RULES.departments || []).map(function (d) { return d.name; });
+    state.rules.forEach(function (rule) {
+      (rule.departments || []).forEach(function (name) {
+        if (name && name !== '*' && names.indexOf(name) < 0) names.push(name);
+      });
+    });
     // 自動偵測或舊設定的名稱不在清單中時仍保留，避免切換分頁就被清掉。
     if (state.department && names.indexOf(state.department) < 0) names.unshift(state.department);
     return '<option value="">請選擇系所</option>' + names.map(function (name) {
@@ -740,7 +792,8 @@
   }
   function renderSettings() {
     var termOptions = state.semesters.map(function (item) { var value = String(item.TERMID); var label = first(item.LABEL, item.label, item.ACADMICYEAR && item.ACADMICYEAR + '-' + item.ACADMICTERM, value); return '<option value="' + esc(value) + '" ' + (state.term && String(state.term.TERMID) === value ? 'selected' : '') + '>' + esc(label) + '</option>'; }).join('');
-    return '<form class="cgu-form" onsubmit="return false"><label>讀取學期<select data-setting="term">' + termOptions + '</select></label><label>系所<select data-setting="department">' + departmentOptions() + '</select></label><label>入學學年度/學期<input data-setting="admissionTerm" type="text" value="' + esc(state.admissionTerm) + '" placeholder="例如：112 或 112-1"></label><label><input data-setting="includePlanned" type="checkbox" ' + (state.includePlanned ? 'checked' : '') + '> 把預選課程納入預估</label><label><input data-setting="includeInProgress" type="checkbox" ' + (state.includeInProgress ? 'checked' : '') + '> 把修課中課程納入預估</label><label><input data-setting="honors" type="checkbox" ' + (state.honors ? 'checked' : '') + '> 修讀榮譽學程（目前僅 112 學年度入學規則；學分另計，不併入畢業總學分）</label><label>匯入規則 JSON（格式：{ "rules": [...] }）<input class="cgu-import" data-import-rules="true" type="file" accept="application/json,.json"></label></form><p class="cgu-muted">來源：' + esc(state.ruleSource) + '。完整 SQL schema 位於 userscript/data/graduation-rules.sql，可用 sql.js/SQLite 產生同格式 JSON。</p><button class="cgu-form" data-action="reset-rules" type="button">恢復內建 seed</button>';
+    var externalStatus = state.rulesLoading ? '正在載入…' : (state.rulesError ? state.rulesError : (state.rulesLoadedAt ? '最近載入：' + state.rulesLoadedAt : '尚未載入'));
+    return '<form class="cgu-form" onsubmit="return false"><label>讀取學期<select data-setting="term">' + termOptions + '</select></label><label>系所（可輸入公告上的完整名稱）<input data-setting="department" type="text" value="' + esc(state.department) + '" placeholder="例如：資訊工程學系"></label><label>入學學年度/學期<input data-setting="admissionTerm" type="text" value="' + esc(state.admissionTerm) + '" placeholder="例如：112 或 112-1"></label><label><input data-setting="includePlanned" type="checkbox" ' + (state.includePlanned ? 'checked' : '') + '> 把預選課程納入預估</label><label><input data-setting="includeInProgress" type="checkbox" ' + (state.includeInProgress ? 'checked' : '') + '> 把修課中課程納入預估</label><label><input data-setting="honors" type="checkbox" ' + (state.honors ? 'checked' : '') + '> 修讀榮譽學程（目前僅 112 學年度入學規則；學分另計，不併入畢業總學分）</label><label>外部規則資料 URL（JSON、.sql 或 SQLite .db）<input data-setting="externalRulesUrl" type="text" value="' + esc(state.externalRulesUrl) + '" placeholder="https://raw.githubusercontent.com/Hanson0901/cgu_tmpo/main/CGU-Course-Selector-Web/userscript/data/graduation-rules.sqlite"></label><button data-action="load-external-rules" type="button" ' + (state.rulesLoading ? 'disabled' : '') + '>載入外部規則</button><label>匯入規則 JSON（格式：{ "rules": [...] }）<input class="cgu-import" data-import-rules="true" type="file" accept="application/json,.json"></label></form><p class="cgu-muted">目前來源：' + esc(state.ruleSource) + '。' + esc(externalStatus) + '</p><p class="cgu-muted">SQLite schema／seed：userscript/data/graduation-rules.sql；外部資料失敗時會保留目前規則。</p><button class="cgu-form" data-action="reset-rules" type="button">恢復內建 seed</button>';
   }
   function render() {
     var root = ensurePanel(), box = root.querySelector('.cgu-box'), body = root.querySelector('.cgu-body');
@@ -759,6 +812,7 @@
     else body.innerHTML = renderSchedule();
   }
   ensurePanel(); readSettings(); render();
+  if (state.externalRulesUrl) loadExternalRules(true);
   load();
   var lastUrl = location.href, timer = null;
   function routeChanged() {
