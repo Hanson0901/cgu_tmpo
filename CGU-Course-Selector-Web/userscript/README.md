@@ -19,7 +19,7 @@ powershell -ExecutionPolicy Bypass -File .\userscript\build.ps1
 在「設定」填入外部規則資料 URL 後按「載入外部規則」，腳本會用 sql.js 讀取 JSON、SQL dump 或 SQLite 檔案。此專案的可直接使用網址為：
 
 ```text
-https://raw.githubusercontent.com/Hanson0901/cgu_tmpo/main/CGU-Course-Selector-Web/userscript/data/graduation-rules.sqlite
+https://raw.githubusercontent.com/Hanson0901/cgu_tmpo/hanson/CGU-Course-Selector-Web/userscript/data/graduation-rules.sqlite
 ```
 
 URL 會保存於 Tampermonkey 的 userscript 儲存區；載入失敗時仍保留內建 seed。`data/graduation-rules.sqlite` 已合併通用規則、24 個系所規則、各學年度課程資料與通識課程表。課程列的 `parser_status` 只有 `parsed`、`reviewed`、`downloaded` 會參與計算，`needs_review` 只供資料稽核。
