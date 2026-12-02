@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS graduation_rules (
   count_in_progress INTEGER NOT NULL DEFAULT 0,
   count_planned INTEGER NOT NULL DEFAULT 0,
   program TEXT, -- 非空值（例如 'honors'）的規則只在使用者勾選該學程時套用
+  dedupe_by TEXT, -- 例如 'id'：同名但不同開課序號的課程可分開計算
   source_url TEXT,
   source_note TEXT,
   FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE CASCADE,
@@ -686,7 +687,7 @@ INSERT OR IGNORE INTO graduation_rules(id, department_id, admission_term_id, lab
 INSERT OR IGNORE INTO rule_courses(rule_id, course_name, mode) VALUES ('honors-critical', '批判性思考', 'include'), ('honors-critical', '品德與幸福', 'include');
 INSERT OR IGNORE INTO graduation_rules(id, department_id, admission_term_id, label, kind, required_credits, program, source_url, source_note) VALUES ('honors-forum', '*', '112', '榮譽學程｜青年領袖論壇（必修 2 學分）', 'credits', 2, 'honors', 'data/rules/榮譽學程學生手冊_112入學適用.pdf', '全校共構必修，二上；可抵修通識多元選修任一領域 2 學分。');
 INSERT OR IGNORE INTO rule_courses(rule_id, course_name, mode) VALUES ('honors-forum', '青年領袖論壇', 'include');
-INSERT OR IGNORE INTO graduation_rules(id, department_id, admission_term_id, label, kind, required_credits, program, source_url, source_note) VALUES ('honors-english', '*', '112', '榮譽學程｜英文專修學習（必修 6 學分）', 'credits', 6, 'honors', 'data/rules/榮譽學程學生手冊_112入學適用.pdf', '全校共構必修，一～三年級共 6 學期、每學期 1 學分；可抵修通識英文領域 6 學分。');
+INSERT OR IGNORE INTO graduation_rules(id, department_id, admission_term_id, label, kind, required_credits, program, dedupe_by, source_url, source_note) VALUES ('honors-english', '*', '112', '榮譽學程｜英文專修學習（必修 6 學分）', 'credits', 6, 'honors', 'id', 'data/rules/榮譽學程學生手冊_112入學適用.pdf', '全校共構必修，一～三年級共 6 學期、每學期 1 學分；可抵修通識英文領域 6 學分。');
 INSERT OR IGNORE INTO rule_courses(rule_id, course_name, mode) VALUES ('honors-english', '英文專修學習', 'include');
 INSERT OR IGNORE INTO graduation_rules(id, department_id, admission_term_id, label, kind, required_credits, program, source_url, source_note) VALUES ('honors-advanced', '*', '112', '榮譽學程｜三院進階專業課程（必選修 3 學分）', 'credits', 3, 'honors', 'data/rules/榮譽學程學生手冊_112入學適用.pdf', '可跨院修讀，採計為各系選修之自由學分。「校外實習」「海外研習」指工學院帶站課程，其他系同名課程也會被算入，請自行確認。');
 INSERT OR IGNORE INTO rule_courses(rule_id, course_name, mode) VALUES ('honors-advanced', '跨文化、健康、與醫療', 'include_exact'), ('honors-advanced', '國際醫療專業人才培育', 'include_exact'), ('honors-advanced', '大腦與認知科學', 'include_exact'), ('honors-advanced', '人工智慧', 'include_exact'), ('honors-advanced', '校外實習', 'include_exact'), ('honors-advanced', '海外研習', 'include_exact'), ('honors-advanced', '智慧感測實務應用', 'include_exact'), ('honors-advanced', '物聯網產業創新應用個案', 'include_exact'), ('honors-advanced', '國際管理人才培育', 'include_exact'), ('honors-advanced', '人工智慧講座', 'include_exact'), ('honors-advanced', '國際教育及生活體驗', 'include_exact'), ('honors-advanced', '國際智慧專業人才培育', 'include_exact');

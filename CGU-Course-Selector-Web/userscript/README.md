@@ -24,6 +24,8 @@ https://raw.githubusercontent.com/Hanson0901/cgu_tmpo/hanson/CGU-Course-Selector
 
 URL 會保存於 Tampermonkey 的 userscript 儲存區；載入失敗時仍保留內建 seed。`data/graduation-rules.sqlite` 已合併通用規則、24 個系所規則、各學年度課程資料與通識課程表。課程列的 `parser_status` 只有 `parsed`、`reviewed`、`downloaded` 會參與計算，`needs_review` 只供資料稽核。
 
+catalog 的預選結果若顯示「成功／分發成功／已選上」，會先視為已通過納入畢業門檻；其他「預選」或「修課中」課程仍依設定頁的納入選項處理。榮譽學程的英文專修學習依不同開課序號去重，六次可正確累計 6 學分。
+
 成績 API 的歷史課程通常沒有課程類別欄位，因此規則會用官方通識課程表的課名對照核心課程與五個多元領域；未分類課程不會被算成多元領域。更新腳本後若曾匯入舊規則，請在「設定」按「恢復內建 seed」再重新整理。
 
 `src/graduation-calculator.js` 是不依賴框架的瀏覽器模組，建置時會內嵌到油猴入口。設定頁可填系所與入學學期，也可匯入同格式的規則 JSON；匯入內容只保存在瀏覽器的 userscript 專用 localStorage。

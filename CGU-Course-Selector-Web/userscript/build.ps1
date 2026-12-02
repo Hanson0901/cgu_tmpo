@@ -9,7 +9,7 @@ $metadata = @'
 // ==UserScript==
 // @name         CGU iCGU Course Helper
 // @namespace    https://github.com/Wei-ChengTW/CGU-Course-Selector-Web
-// @version      0.4.2
+// @version      0.4.3
 // @description  Add schedule preview, graduation progress, external SQLite rules and course discussion links to iCGU/catalog
 // @match        https://i.cgu.edu.tw/*
 // @match        https://catalog.cgu.edu.tw/*

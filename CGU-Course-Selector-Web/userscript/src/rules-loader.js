@@ -190,6 +190,7 @@
         sameDepartment: asBool(first(row.same_department, row.sameDepartment)),
         countInProgress: asBool(first(row.count_in_progress, row.countInProgress)),
         countPlanned: asBool(first(row.count_planned, row.countPlanned)),
+        dedupeBy: text(first(row.dedupe_by, row.dedupeBy)),
         departments: [],
         categories: [],
         domainCourses: {}

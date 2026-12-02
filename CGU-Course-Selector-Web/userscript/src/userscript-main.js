@@ -179,8 +179,29 @@
   function normalizeSelected(row) {
     row = row || {};
     var rawStatus = text(first(row.STATUS, row.status, row.狀態, row.STATE));
-    var selectedStatus = ['停修', '退選', '不及格', '未通過'].indexOf(key(rawStatus)) >= 0 ? 'failed' :
-      (['進行中', '修課中'].indexOf(key(rawStatus)) >= 0 ? 'inProgress' : 'planned');
+    var result = text(first(
+      row.RESULT, row.RESULTNAME, row.RESULTSTATUS, row.RESULT_STATUS,
+      row.DISTRIBUTIONRESULT, row.DISTRIBUTION_RESULT, row.ALLOCATIONRESULT,
+      row.ALLOCATION_RESULT, row.SELECTRESULT, row.SELECT_RESULT,
+      row.SELECTIONRESULT, row.SELECTION_RESULT, row.預選結果, row.分發結果,
+      row.結果
+    ));
+    var resultKey = key(result), statusKey = key(rawStatus);
+    var failureWords = ['停修', '退選', '不及格', '未通過', '未成功', '失敗', '衝堂', '額滿', '人數上限', '未分發', '未選上', '未錄取'];
+    var successWords = ['成功', '分發成功', '預選成功', '選課成功', '已分發', '已選上', '錄取', '通過', 'pass', 'passed'];
+    function containsAny(value, words) {
+      return words.some(function (word) { var candidate = key(word); return value === candidate || value.indexOf(candidate) >= 0; });
+    }
+    // catalog booking pages expose the allocation outcome in a 「結果」欄位.
+    // A successful allocation is already a real selection for planning, so it
+    // must be counted as passed even though the course has no final grade yet.
+    var selectedStatus = containsAny(resultKey, failureWords) || containsAny(statusKey, failureWords) ? 'failed' :
+      (containsAny(resultKey, successWords) || containsAny(statusKey, successWords) ? 'passed' :
+        (['進行中', '修課中'].indexOf(statusKey) >= 0 ? 'inProgress' : 'planned'));
+    if (selectedStatus === 'planned') {
+      var approved = key(first(row.APPROVED, row.PASSED, row.是否通過, row.SELECTED, row.ISSELECTED, row.SUCCESS));
+      if (['true', 'yes', 'y', '是', '成功', '通過', '1'].indexOf(approved) >= 0) selectedStatus = 'passed';
+    }
     return {
       id: text(first(row.SECTIONID, row.sectionid, row.id, row.開課序號)),
       name: text(first(row.CCOURSENAME, row.ECOURSENAME, row.courseName, row.course_name, row.課程名稱, row.name, row.SUBJECTNAME)),
@@ -245,7 +266,8 @@
         category: indexOfHeader(headers, /課程類別|課程分類|性質|類別|classification|category/i),
         domain: indexOfHeader(headers, /領域|field/i),
         time: indexOfHeader(headers, /上課時間|時間|time/i),
-        status: indexOfHeader(headers, /狀態|修課狀態|status/i)
+         priority: indexOfHeader(headers, /志願序|順位|優先序|priority|rank/i),
+         status: indexOfHeader(headers, /狀態|修課狀態|結果|分發|預選結果|status|result/i)
       };
       return map.name >= 0 || map.id >= 0 || map.credits >= 0 ? map : null;
     }
@@ -269,7 +291,12 @@
         try { sectionId = href ? new URL(href, location.href).searchParams.get('sectionid') || new URL(href, location.href).searchParams.get('SECTIONID') || '' : ''; } catch (_) { /* ignore malformed links */ }
         var id = cellAt(cells, map.id) || sectionId || cellAt(cells, map.code);
         var creditCell = cellAt(cells, map.credits);
-        if (!creditCell) creditCell = cells.find(function (cell) { return /^\d+(?:\.\d+)?$/.test(cell); }) || '0';
+         if (!creditCell) {
+           var numericCredits = cells.filter(function (cell, cellIndex) {
+             return cellIndex !== map.priority && cellIndex !== map.id && /^\d+(?:\.\d+)?$/.test(cell);
+           });
+           creditCell = numericCredits.length === 1 ? numericCredits[0] : '0';
+         }
         output.push(normalizeSelected({
           SECTIONID: id,
           CCOURSENAME: name,
@@ -277,7 +304,8 @@
           CLASSIFICATIONCATNAME: cellAt(cells, map.category),
           FIELDNAME: cellAt(cells, map.domain),
           C_PTIME: cellAt(cells, map.time) || cells.join(' '),
-          STATUS: cellAt(cells, map.status)
+           STATUS: cellAt(cells, map.status),
+           RESULT: cellAt(cells, map.status)
         }));
       });
     });
@@ -609,7 +637,12 @@
     return Calculator.calculate({
       rules: rules,
       courses: state.grades,
-      selectedCourses: state.includePlanned ? state.selected : [],
+      // A successful allocation is already a confirmed selection and must be
+      // counted even when the user does not opt in to speculative planned
+      // courses. Other planned/in-progress rows still follow the checkbox.
+      selectedCourses: state.selected.filter(function (course) {
+        return course.passed || state.includePlanned;
+      }),
       department: state.department,
       admissionTerm: state.admissionTerm,
       programs: state.honors ? ['honors'] : []

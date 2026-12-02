@@ -132,6 +132,8 @@ assert.deepStrictEqual(unknownDomain.qualifyingDomains, []);
 assert.strictEqual(calculator.normalizeCourse({ name: '尚未評分', credits: '3學分' }).status, 'inProgress');
 assert.strictEqual(calculator.normalizeCourse({ 課程名稱: 'CSV 通過', 學分數: '2', 是否通過: 'True' }).status, 'passed');
 assert.strictEqual(calculator.normalizeCourse({ 課程名稱: 'CSV 不及格', 學分數: '2', 是否通過: 'False', 成績: 0 }).status, 'failed');
+assert.strictEqual(calculator.normalizeCourse({ 課程名稱: '預選成功', 學分數: '2', 結果: '成功' }).status, 'passed');
+assert.strictEqual(calculator.normalizeCourse({ 課程名稱: '預選失敗', 學分數: '2', 分發結果: '衝堂' }).status, 'failed');
 const apiCourse = calculator.normalizeCourse({ CCOURSENAME: 'API 課程', SECTIONID: 'S1', CREDIT: '3', CLASSIFICATIONCATNAME: '系定必修', SCORE: '85', ACADMICYEAR: '114', ACADMICTERM: '1' });
 assert.deepStrictEqual({ name: apiCourse.name, id: apiCourse.id, credits: apiCourse.credits, category: apiCourse.category, term: apiCourse.term, status: apiCourse.status }, { name: 'API 課程', id: 'S1', credits: 3, category: '系定必修', term: '114-1', status: 'passed' });
 const retake = calculator.calculate({

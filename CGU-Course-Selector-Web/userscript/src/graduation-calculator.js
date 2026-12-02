@@ -35,6 +35,19 @@
 
   function courseStatus(course) {
     if (course.passed === true || ["true", "1", "yes", "y", "是", "通過", "及格"].indexOf(key(firstValue(course.是否通過, course.APPROVED))) >= 0) return "passed";
+    var allocation = key(firstValue(
+      course.result, course.RESULT, course.RESULTNAME, course.RESULTSTATUS,
+      course.DISTRIBUTIONRESULT, course.DISTRIBUTION_RESULT,
+      course.ALLOCATIONRESULT, course.ALLOCATION_RESULT,
+      course.SELECTRESULT, course.SELECT_RESULT, course.SELECTIONRESULT,
+      course.SELECTION_RESULT, course.預選結果, course.分發結果, course.結果
+    ));
+    if (["成功", "分發成功", "預選成功", "選課成功", "已分發", "已選上", "錄取", "pass", "passed"].some(function (value) {
+      value = key(value); return allocation === value || allocation.indexOf(value) >= 0;
+    })) return "passed";
+    if (["停修", "退選", "不及格", "未通過", "未成功", "失敗", "衝堂", "額滿", "人數上限", "未分發", "未選上", "未錄取"].some(function (value) {
+      value = key(value); return allocation === value || allocation.indexOf(value) >= 0;
+    })) return "failed";
     if (course.failed === true || ["false", "0", "no", "n", "否", "不及格", "未通過"].indexOf(key(firstValue(course.是否通過, course.APPROVED))) >= 0) {
       // A CSV row marked false with no grade is normally an in-progress
       // course; an explicit failing grade remains failed below.
